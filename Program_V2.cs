@@ -5324,19 +5324,19 @@ internal static class Program_V2
         string outputPath
     )
     {
-        // 원본 CadDocument를 그대로 다시 쓰면 삭제된 객체의 Handle이나
-        // BlockRecord 참조가 남을 수 있다. 최종 형상만 새 문서로 복제해
-        // Handle, Owner 및 테이블 참조를 처음부터 다시 구성한다.
+        // 수정된 원본 문서를 직접 저장하지 않고, 새 문서에 형상·문자·치수를
+        // 복제해 Handle/Owner와 시스템 객체를 처음부터 정상 등록한다.
         CadDocument cleanDocument =
             CreateCleanOutputDocument(document);
 
-        // ACadSharp가 복제하거나 치수 UpdateBlock()으로 생성한 객체 중
-        // 일부가 잘못된 가시성 값으로 기록되면 AutoCAD AUDIT에서
-        // "객체 가시성이 부정확함" 오류가 반복된다.
-        // 저장 직전에 모든 공간과 블록 내부 엔티티를 정상 표시 상태로 맞춘다.
+        NormalizeGeneratedDimensions(cleanDocument);
         NormalizeEntityVisibility(cleanDocument);
-
         ValidateEntitiesBeforeSave(cleanDocument);
+
+        // 새 CadDocument를 만든 직후 제거하면 후속 Layout 처리 과정에서
+        // Paper Space Viewport가 다시 생길 수 있다. 실제 저장 직전에
+        // 마지막으로 제거해야 DWG에 잘못된 Viewport가 기록되지 않는다.
+        RemoveGeneratedViewports(cleanDocument);
 
         using DwgWriter writer = new(
             outputPath,
@@ -5344,6 +5344,78 @@ internal static class Program_V2
         );
 
         writer.Write();
+    }
+
+    /// <summary>
+    /// ACadSharp가 생성한 치수 그래픽 블록을 AutoCAD가 저장하는 형식과
+    /// 동일하게 정리한다. 치수 본체와 화면에 보이는 문자/선은 유지한다.
+    /// </summary>
+    private static void NormalizeGeneratedDimensions(
+        CadDocument document
+    )
+    {
+        List<Dimension> dimensions = document.Entities
+            .OfType<Dimension>()
+            .ToList();
+
+        // 이름 충돌 없이 *D0, *D1 ... 순서로 바꾸기 위해 먼저 임시
+        // 이름을 부여한다. ACadSharp 기본 이름 *D{Handle}은 AutoCAD가
+        // 파일을 열 때 다시 고치는 비표준 이름이다.
+        for (int index = 0; index < dimensions.Count; index++)
+        {
+            BlockRecord? block = dimensions[index].Block;
+            if (block != null)
+            {
+                block.Name = $"*D_TMP_{block.Handle:X}_{index}";
+            }
+        }
+
+        for (int index = 0; index < dimensions.Count; index++)
+        {
+            Dimension dimension = dimensions[index];
+            BlockRecord? block = dimension.Block;
+
+            if (block == null)
+            {
+                throw new InvalidDataException(
+                    $"치수 그래픽 블록이 없습니다. Handle={dimension.Handle:X}"
+                );
+            }
+
+            block.Name = $"*D{index}";
+            block.IsAnonymous = true;
+            block.BlockEntity.IsInvisible = false;
+            block.BlockEnd.IsInvisible = false;
+
+            foreach (Entity entity in block.Entities)
+            {
+                entity.IsInvisible = false;
+
+                // ACadSharp가 치수 문자에 기본값 None(0)을 기록하지만,
+                // AutoCAD의 유효한 기본값은 AtLeast(1)이다.
+                if (entity is MText dimensionText)
+                {
+                    dimensionText.LineSpacingStyle =
+                        LineSpacingStyleType.AtLeast;
+                }
+            }
+
+            // AutoCAD가 AUDIT/저장 시 복구하던 DIMSTYLE → DIMENSION
+            // 영구 참조를 미리 등록한다.
+            if (dimension.Style != null &&
+                !dimension.Style.Reactors.Any(item =>
+                    ReferenceEquals(item, dimension)
+                ))
+            {
+                dimension.Style.AddReactor(dimension);
+            }
+        }
+
+        // AutoCAD가 첫 저장 때 자동으로 추가하던 표준 변수다.
+        document.DictionaryVariables?.AddOrUpdateVariable(
+            "DIMASSOC",
+            "1"
+        );
     }
 
     private static void NormalizeEntityVisibility(
@@ -5643,46 +5715,39 @@ internal static class Program_V2
     }
 
     /// <summary>
-    /// 수정 결과에서 실제로 사용하는 객체만 새 CadDocument로 옮긴다.
-    /// Clone된 객체는 Handle과 Owner가 초기화되며 새 문서에 추가될 때
-    /// Layer, LineType, DimensionStyle 및 BlockRecord가 새로 등록된다.
+    /// 원본과 같은 DWG 버전으로 새 문서를 만들고 수정된 Model Space
+    /// 객체를 복제한다. 문자와 치수를 유지하면서 원본의 시스템 사전,
+    /// Handle 및 Owner 연결이 새 출력 파일로 따라오지 않게 한다.
     /// </summary>
     private static CadDocument CreateCleanOutputDocument(
         CadDocument sourceDocument
     )
     {
-        // 기본 문서를 만든 뒤 Header.Version만 바꾸면, 생성 시 들어간
-        // 기본 ObjectDBX 객체는 처음 버전의 형식으로 남을 수 있다.
-        // 처음부터 원본과 같은 버전으로 생성해야 내부 기본 객체까지
-        // 동일한 DWG 버전에 맞게 만들어진다.
+        // 원본 문서 자체를 다시 저장하면 원본의 ACDBPLACEHOLDER와
+        // *Active VPort 같은 시스템 객체 및 기존 Handle이 함께 따라온다.
+        // 원본과 같은 DWG 버전의 새 문서를 먼저 만들고, 실제 출력에
+        // 필요한 스타일과 엔티티만 옮겨 시스템 객체를 정상 상태로 만든다.
         CadDocument cleanDocument = new(
             sourceDocument.Header.Version
         );
 
-        // CadDocument(AC1015)도 ACadSharp 내부에서 최신 버전용 기본
-        // 비그래픽 객체를 자동 생성한다. 원본 AutoCAD 2000 도면에는
-        // 없던 아래 22개 객체가 ObjectDBX 프록시로 표시되므로 제거한다.
-        // TABLESTYLE 1 + MATERIAL 3 + SCALE 17 + MLEADERSTYLE 1 = 22
+        // CNC에서 CTABLESTYLE/프록시 경고를 만드는 최신 기본 사전과
+        // 그 시스템 변수 참조를 함께 제거한다.
         RemoveModernDefaultObjects(cleanDocument);
 
-        // ACadSharp가 새 CadDocument에 자동 생성하는 Paper Space Viewport가
-        // AutoCAD AUDIT에서 반복되는 단일 가시성 오류의 원인이 될 수 있다.
-        // CNC 출력은 Model Space만 사용하므로 저장 전에 제거하고,
-        // AutoCAD가 필요할 때 정상 Viewport를 다시 만들도록 둔다.
+        // 새 문서 생성 시 Paper Space에 자동으로 들어가는 Viewport
+        // 엔티티는 CNC 출력에 필요하지 않으므로 제외한다. VPORT 테이블의
+        // *Active 레코드는 유지하며 아래에서 도면 범위와 일치시킨다.
         RemoveGeneratedViewports(cleanDocument);
 
-        // AC1015 같은 구형 DWG는 문자열을 유니코드가 아니라 도면의
-        // 코드페이지로 기록한다. 새 문서의 기본 ANSI_1252를 그대로
-        // 사용하면 한글 Layout 이름과 한글 문자가 ??로 치환된다.
-        // 원본에서 읽은 DWGCODEPAGE를 반드시 새 문서에도 유지한다.
+        // AC1015 계열에서 한글 문자와 Layout 이름이 손상되지 않도록
+        // 원본 코드 페이지를 그대로 유지한다.
         cleanDocument.Header.CodePage =
             sourceDocument.Header.CodePage;
-
         cleanDocument.Header.ShowModelSpace = true;
 
-        // 객체를 먼저 추가하면 같은 이름의 기본 Standard 스타일에
-        // 연결되면서 원본의 글자 높이, 화살표 크기 등이 사라진다.
-        // 모든 객체와 Layout을 복사하기 전에 원본 스타일을 구성한다.
+        // TEXT와 DIMENSION을 추가하기 전에 원본 스타일을 새 문서에
+        // 구성해야 글꼴, 문자 높이, 화살표 크기 등이 유지된다.
         CopySourceDrawingStyles(
             sourceDocument,
             cleanDocument
@@ -5692,9 +5757,8 @@ internal static class Program_V2
 
         foreach (Entity sourceEntity in sourceDocument.Entities)
         {
-            // 새 CadDocument가 정상적인 기본 Paper Space와 Viewport를
-            // 이미 생성한다. 원본 Viewport를 다시 복제하면 Layout 참조와
-            // 가시성 값이 충돌해 AUDIT 오류가 반복될 수 있으므로 제외한다.
+            // Paper Space Viewport 엔티티는 새 문서의 Layout 구조와
+            // 소유자 참조가 다르므로 원본 객체를 복제하지 않는다.
             if (sourceEntity is Viewport)
             {
                 continue;
@@ -5709,30 +5773,17 @@ internal static class Program_V2
             Entity clonedEntity =
                 (Entity)sourceEntity.Clone();
 
-            // Clone은 Reactor와 Handle은 제거하지만 XDictionary는 복제한다.
-            // 원본 파일의 사전 참조가 출력 파일로 따라오지 않게 제거한다.
+            // 원본 문서의 확장 사전 및 Handle/Owner 참조가 새 파일로
+            // 따라오지 않게 제거한 뒤 새 문서에 등록한다.
             RemoveExtendedDictionaryFromClone(clonedEntity);
-
             cleanDocument.Entities.Add(clonedEntity);
 
-            // 치수는 원본 익명 치수 블록을 그대로 사용하지 않고,
-            // 새 문서에 연결된 뒤 현재 좌표와 스타일로 다시 생성한다.
+            // 치수 본체와 익명 *D 그래픽 블록을 새 문서 안에서 함께
+            // 생성한다. 따라서 치수와 텍스트를 삭제하지 않고 유지한다.
             if (clonedEntity is Dimension dimension)
             {
                 dimension.UpdateBlock();
             }
-        }
-
-        // Paper Space/Layout은 복제하지 않는다. 새 문서가 생성한 정상적인
-        // 기본 Layout과 Viewport를 그대로 사용해 단일 Viewport의 잘못된
-        // Visibility 및 소유자 참조가 출력 파일로 따라오는 것을 막는다.
-
-        if (cleanDocument.Entities.Count == 0 &&
-            sourceDocument.Entities.Count > 0)
-        {
-            throw new Exception(
-                "새 DWG로 옮길 수 있는 지원 객체가 없습니다."
-            );
         }
 
         if (skippedEntityTypes.Count > 0)
@@ -5751,6 +5802,14 @@ internal static class Program_V2
             );
         }
 
+        if (cleanDocument.Entities.Count == 0 &&
+            sourceDocument.Entities.Count > 0)
+        {
+            throw new Exception(
+                "새 DWG로 옮길 수 있는 지원 객체가 없습니다."
+            );
+        }
+
         // 새 문서는 기본 화면 중심과 도면 범위가 (0, 0)에 머문다.
         // 실제 출력 객체 범위로 갱신하지 않으면 정상 객체가 저장되어도
         // 파일을 처음 열었을 때 빈 화면처럼 보일 수 있다.
@@ -5764,6 +5823,224 @@ internal static class Program_V2
     }
 
     /// <summary>
+    /// 원본 객체의 최종 좌표와 형상값만 사용하여 새 기본 도형을 만든다.
+    /// POLYLINE2D는 LWPOLYLINE으로 변환하지 않고 원래 형식을 유지한다.
+    /// </summary>
+    private static Entity? CreateCleanGeometryEntity(
+        Entity sourceEntity,
+        CadDocument targetDocument
+    )
+    {
+        Entity? newEntity;
+
+        switch (sourceEntity)
+        {
+            case Line sourceLine:
+                newEntity = new Line(
+                    new XYZ(
+                        sourceLine.StartPoint.X,
+                        sourceLine.StartPoint.Y,
+                        sourceLine.StartPoint.Z
+                    ),
+                    new XYZ(
+                        sourceLine.EndPoint.X,
+                        sourceLine.EndPoint.Y,
+                        sourceLine.EndPoint.Z
+                    )
+                )
+                {
+                    Normal = sourceLine.Normal,
+                    Thickness = sourceLine.Thickness
+                };
+                break;
+
+            case Arc sourceArc:
+                newEntity = new Arc(
+                    new XYZ(
+                        sourceArc.Center.X,
+                        sourceArc.Center.Y,
+                        sourceArc.Center.Z
+                    ),
+                    sourceArc.Radius,
+                    sourceArc.StartAngle,
+                    sourceArc.EndAngle
+                )
+                {
+                    Normal = sourceArc.Normal,
+                    Thickness = sourceArc.Thickness
+                };
+                break;
+
+            case Circle sourceCircle:
+                newEntity = new Circle(
+                    new XYZ(
+                        sourceCircle.Center.X,
+                        sourceCircle.Center.Y,
+                        sourceCircle.Center.Z
+                    ),
+                    sourceCircle.Radius
+                )
+                {
+                    Normal = sourceCircle.Normal,
+                    Thickness = sourceCircle.Thickness
+                };
+                break;
+
+            case LwPolyline sourcePolyline:
+            {
+                LwPolyline newPolyline = new()
+                {
+                    ConstantWidth = sourcePolyline.ConstantWidth,
+                    Elevation = sourcePolyline.Elevation,
+                    Flags = sourcePolyline.Flags,
+                    Normal = sourcePolyline.Normal,
+                    Thickness = sourcePolyline.Thickness
+                };
+
+                foreach (LwPolyline.Vertex sourceVertex in
+                    sourcePolyline.Vertices)
+                {
+                    newPolyline.Vertices.Add(
+                        new LwPolyline.Vertex(
+                            new XY(
+                                sourceVertex.Location.X,
+                                sourceVertex.Location.Y
+                            )
+                        )
+                        {
+                            Bulge = sourceVertex.Bulge,
+                            CurveTangent = sourceVertex.CurveTangent,
+                            EndWidth = sourceVertex.EndWidth,
+                            Flags = sourceVertex.Flags,
+                            Id = sourceVertex.Id,
+                            StartWidth = sourceVertex.StartWidth
+                        }
+                    );
+                }
+
+                newEntity = newPolyline;
+                break;
+            }
+
+            case Polyline2D sourcePolyline:
+            {
+                Polyline2D newPolyline = new()
+                {
+                    Elevation = sourcePolyline.Elevation,
+                    EndWidth = sourcePolyline.EndWidth,
+                    Flags = sourcePolyline.Flags,
+                    MatchVerticesEntityProperties = true,
+                    Normal = sourcePolyline.Normal,
+                    SmoothSurface = sourcePolyline.SmoothSurface,
+                    StartWidth = sourcePolyline.StartWidth,
+                    Thickness = sourcePolyline.Thickness
+                };
+
+                foreach (Vertex2D sourceVertex in sourcePolyline.Vertices)
+                {
+                    newPolyline.Vertices.Add(
+                        new Vertex2D(
+                            new XYZ(
+                                sourceVertex.Location.X,
+                                sourceVertex.Location.Y,
+                                sourceVertex.Location.Z
+                            )
+                        )
+                        {
+                            Bulge = sourceVertex.Bulge,
+                            CurveTangent = sourceVertex.CurveTangent,
+                            EndWidth = sourceVertex.EndWidth,
+                            Flags = sourceVertex.Flags,
+                            Id = sourceVertex.Id,
+                            StartWidth = sourceVertex.StartWidth
+                        }
+                    );
+                }
+
+                newEntity = newPolyline;
+                break;
+            }
+
+            default:
+                return null;
+        }
+
+        CopyCleanEntityProperties(
+            sourceEntity,
+            newEntity,
+            targetDocument
+        );
+
+        return newEntity;
+    }
+
+    private static void CopyCleanEntityProperties(
+        Entity sourceEntity,
+        Entity targetEntity,
+        CadDocument targetDocument
+    )
+    {
+        targetEntity.Layer = GetOrCreateCleanLayer(
+            sourceEntity.Layer,
+            targetDocument
+        );
+        targetEntity.LineType = GetOrCreateCleanLineType(
+            sourceEntity.LineType,
+            targetDocument
+        );
+        targetEntity.Color = sourceEntity.Color;
+        targetEntity.LineTypeScale = sourceEntity.LineTypeScale;
+        targetEntity.LineWeight = sourceEntity.LineWeight;
+        targetEntity.Transparency = sourceEntity.Transparency;
+        targetEntity.IsInvisible = false;
+    }
+
+    private static Layer GetOrCreateCleanLayer(
+        Layer sourceLayer,
+        CadDocument targetDocument
+    )
+    {
+        if (targetDocument.Layers.TryGetValue(
+            sourceLayer.Name,
+            out Layer targetLayer
+        ))
+        {
+            CopyScalarTableEntryProperties(sourceLayer, targetLayer);
+            return targetLayer;
+        }
+
+        Layer clonedLayer = (Layer)sourceLayer.Clone();
+        RemoveExtendedDictionaryFromClone(clonedLayer);
+        targetDocument.Layers.Add(clonedLayer);
+        return clonedLayer;
+    }
+
+    private static LineType GetOrCreateCleanLineType(
+        LineType sourceLineType,
+        CadDocument targetDocument
+    )
+    {
+        if (targetDocument.LineTypes.TryGetValue(
+            sourceLineType.Name,
+            out LineType targetLineType
+        ))
+        {
+            CopyScalarTableEntryProperties(
+                sourceLineType,
+                targetLineType
+            );
+            return targetLineType;
+        }
+
+        LineType clonedLineType =
+            (LineType)sourceLineType.Clone();
+
+        RemoveExtendedDictionaryFromClone(clonedLineType);
+        targetDocument.LineTypes.Add(clonedLineType);
+        return clonedLineType;
+    }
+
+    /// <summary>
     /// AC1015 새 문서에 ACadSharp가 자동으로 넣는 최신 버전용 기본
     /// 객체를 제거한다. 현재 변환 대상에는 TABLE, MATERIAL 지정,
     /// 주석 축척 또는 MLEADER가 없으므로 도면 형상에는 영향을 주지 않는다.
@@ -5772,10 +6049,27 @@ internal static class Program_V2
         CadDocument document
     )
     {
+        document.DictionaryVariables?.Remove(
+            DictionaryVariable.CurrentTableStyle
+        );
+        document.DictionaryVariables?.Remove(
+            DictionaryVariable.CurrentAnnotationScale
+        );
+        document.DictionaryVariables?.Remove(
+            DictionaryVariable.CurrentMultiLeaderStyle
+        );
+        document.DictionaryVariables?.Remove("CVIEWDETAILSTYLE");
+        document.DictionaryVariables?.Remove("CVIEWSECTIONSTYLE");
+
         document.TableStyles?.Clear();
         document.Materials?.Clear();
         document.Scales?.Clear();
         document.MLeaderStyles?.Clear();
+
+        document.RootDictionary?.Remove(CadDictionary.AcadTableStyle);
+        document.RootDictionary?.Remove(CadDictionary.AcadMaterial);
+        document.RootDictionary?.Remove(CadDictionary.AcadScaleList);
+        document.RootDictionary?.Remove(CadDictionary.AcadMLeaderStyle);
     }
 
     private static void RemoveGeneratedViewports(
@@ -6366,74 +6660,24 @@ internal static class Program_V2
         double viewHeight
     )
     {
-        try
+        if (!document.VPorts.TryGetValue(
+            VPort.DefaultName,
+            out VPort activeVPort
+        ))
         {
-            PropertyInfo? vPortsProperty =
-                typeof(CadDocument).GetProperty("VPorts");
-
-            if (vPortsProperty?.GetValue(document) is not
-                System.Collections.IEnumerable vPorts)
-            {
-                return;
-            }
-
-            object? activeVPort = null;
-
-            foreach (object? vPort in vPorts)
-            {
-                if (vPort == null)
-                {
-                    continue;
-                }
-
-                string? name = vPort.GetType()
-                    .GetProperty("Name")?
-                    .GetValue(vPort) as string;
-
-                if (string.Equals(
-                    name,
-                    "*Active",
-                    StringComparison.OrdinalIgnoreCase
-                ))
-                {
-                    activeVPort = vPort;
-                    break;
-                }
-
-                activeVPort ??= vPort;
-            }
-
-            if (activeVPort == null)
-            {
-                return;
-            }
-
-            SetWritablePropertyIfCompatible(
-                activeVPort,
-                "ViewCenter",
-                new XY(centerX, centerY)
-            );
-            SetWritablePropertyIfCompatible(
-                activeVPort,
-                "ViewHeight",
-                viewHeight
-            );
-            SetWritablePropertyIfCompatible(
-                activeVPort,
-                "ViewWidth",
-                viewWidth
-            );
-            SetWritablePropertyIfCompatible(
-                activeVPort,
-                "AspectRatio",
-                viewWidth / viewHeight
-            );
+            return;
         }
-        catch
-        {
-            // 뷰 정보는 표시 편의를 위한 값이다. 사용하는 ACadSharp
-            // 버전에 해당 속성이 없더라도 객체와 DWG 저장은 유지한다.
-        }
+
+        // VPORT 테이블 레코드의 실제 중심 속성은 ViewCenter가 아니라
+        // Center다. 중심·높이·비율을 한 번에 맞춰 AutoCAD가 *Active
+        // 레코드를 다시 만들 필요가 없도록 한다.
+        activeVPort.Center = new XY(centerX, centerY);
+        activeVPort.ViewHeight = viewHeight;
+        activeVPort.AspectRatio = viewWidth / viewHeight;
+
+        // 새 CadDocument의 기본값은 Grid 표시가 켜져 있으므로, 원본처럼
+        // 파일을 열었을 때 F7을 누르지 않아도 그리드가 보이지 않게 한다.
+        activeVPort.ShowGrid = false;
     }
 
     private static void SetWritablePropertyIfCompatible(
