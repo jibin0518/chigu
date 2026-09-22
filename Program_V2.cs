@@ -1378,22 +1378,23 @@ internal static class Program_V2
             .Select(group => group.First())
             .ToList();
 
-        // 각 두께 패널 후보 자신의 수정 전 크기로 최소 비율을 결정한다.
-        // 후보 자체가 100x100 이하이면 1.5 이상,
-        // 그 외에는 2.0 이상이며, 모든 경우 4.0 미만이어야 한다.
-        List<EntityData> thicknessPanelBases = allWhiteChiguPolylines
-            .Where(IsThicknessPanelBase)
+        // 패널 탐색 순서만 안정적으로 유지하기 위한 후보 목록이다.
+        // 여기서는 폴리선 외곽 크기로 두께 패널을 확정하지 않는다.
+        // 실제 두께 패널 여부와 방향은 모든 패널에 가로/세로 치수를
+        // 배정한 뒤 ClassifyThicknessPanels에서 치수값으로 결정한다.
+        List<EntityData> priorityPanelBases = allWhiteChiguPolylines
+            .Where(IsNonSquarePolylineSearchCandidate)
             .OrderBy(x => x.MinX)
             .ThenByDescending(x => x.MaxY)
             .ToList();
 
         // 일반 패널 후보에서는 이미 두께 패널로 판정된 기준 객체를 제외한다.
-        HashSet<string> thicknessBaseHandles = thicknessPanelBases
+        HashSet<string> priorityBaseHandles = priorityPanelBases
             .Select(x => x.Handle)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         List<EntityData> normalPanelBases = allPanelBases
-            .Where(x => !thicknessBaseHandles.Contains(x.Handle))
+            .Where(x => !priorityBaseHandles.Contains(x.Handle))
             // 일반 폴리선 기준을 모두 검사한 뒤 원형 기준을 마지막에 검사한다.
             // bool 오름차순은 false(폴리선) 다음 true(원) 순서가 된다.
             .OrderBy(entity => entity.Entity is Circle)
@@ -1404,7 +1405,7 @@ internal static class Program_V2
 
         // 모든 기준 폴리선 Handle을 따로 기억한다.
         // 어느 패널이 먼저 처리되더라도 다른 패널의 기준 객체는 사용 완료로 막지 않는다.
-        HashSet<string> panelBaseHandles = thicknessPanelBases
+        HashSet<string> panelBaseHandles = priorityPanelBases
             .Concat(normalPanelBases)
             .Select(x => x.Handle)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -1417,10 +1418,7 @@ internal static class Program_V2
             StringComparer.OrdinalIgnoreCase
         );
 
-        void TryAddPanel(
-            EntityData panelBase,
-            bool isThicknessPanel
-        )
+        void TryAddPanel(EntityData panelBase)
         {
             bool isVertex16Panel =
                 IsVertex16PanelBase(panelBase);
@@ -1531,12 +1529,8 @@ internal static class Program_V2
                 SearchMaxX = searchMaxX,
                 SearchMaxY = searchMaxY,
                 Entities = members,
-                IsThicknessPanel = isThicknessPanel,
-                ThicknessDirection = isThicknessPanel
-                    ? panelBase.Width > panelBase.Height
-                        ? ThicknessPanelDirection.Horizontal
-                        : ThicknessPanelDirection.Vertical
-                    : ThicknessPanelDirection.None,
+                IsThicknessPanel = false,
+                ThicknessDirection = ThicknessPanelDirection.None,
                 AspectRatio = aspectRatio
             };
 
@@ -1604,22 +1598,17 @@ internal static class Program_V2
             }
         }
 
-        // 1. 두께 패널을 먼저 찾고 객체를 선점한다.
-        foreach (EntityData thicknessBase in thicknessPanelBases)
+        // 1. 비정사각형 폴리선 후보부터 패널 묶음을 만든다.
+        // 이 순서는 객체 선점 안정화용이며 두께 패널 확정과는 무관하다.
+        foreach (EntityData priorityBase in priorityPanelBases)
         {
-            TryAddPanel(
-                thicknessBase,
-                true
-            );
+            TryAddPanel(priorityBase);
         }
 
         // 2. 일반 폴리선 기준을 먼저, 원형 기준을 마지막에 검사한다.
         foreach (EntityData normalBase in normalPanelBases)
         {
-            TryAddPanel(
-                normalBase,
-                false
-            );
+            TryAddPanel(normalBase);
         }
 
         // 모든 패널 탐색이 끝난 뒤 치수 소속을 다시 결정한다.
@@ -1633,6 +1622,10 @@ internal static class Program_V2
                 result,
                 allWhiteChiguPolylines
             );
+
+            // 두께 패널은 폴리선 바운딩 크기가 아니라 이 단계에서
+            // 실제로 연결된 가로/세로 치수값의 비율로 판정한다.
+            ClassifyThicknessPanels(result);
 
             int removedPanelCount = result.RemoveAll(panel =>
                 !IsVertex16PanelBase(panel.BasePolyline) &&
@@ -1734,12 +1727,22 @@ internal static class Program_V2
         IReadOnlyList<EntityData> allWhiteChiguPolylines
     )
     {
+        // 일반 객체를 패널에 묶는 범위와 치수 탐색 범위를 분리한다.
+        // 대형 도면은 치수선과 보조선이 패널 외곽에서 30보다 멀리
+        // 떨어진 경우가 있어 기존 SearchMargin만 사용하면 좌우 두께판의
+        // 가로/세로 치수 중 하나를 놓치고 독립 일반 패널로 오인한다.
+        const double minimumDimensionSearchMargin = 60.0;
+        double dimensionSearchMargin = Math.Max(
+            panel.SearchMargin,
+            minimumDimensionSearchMargin
+        );
+
         if (!IsEntityInsideOrTouchingBounds(
                 dimension,
-                panel.SearchMinX,
-                panel.SearchMinY,
-                panel.SearchMaxX,
-                panel.SearchMaxY
+                panel.BasePolyline.MinX - dimensionSearchMargin,
+                panel.BasePolyline.MinY - dimensionSearchMargin,
+                panel.BasePolyline.MaxX + dimensionSearchMargin,
+                panel.BasePolyline.MaxY + dimensionSearchMargin
             ))
         {
             return false;
@@ -1899,8 +1902,9 @@ internal static class Program_V2
     }
 
     /// <summary>
-    /// 패널 기준 폴리선의 가로/세로 비율로 두께 패널을 선택적으로 분류한다.
-    /// 두께 패널이 없는 도면에서는 모든 패널이 None으로 유지되며 예외를 발생시키지 않는다.
+    /// 패널에 연결된 가로/세로 치수값의 비율로 두께 패널을 분류한다.
+    /// 두 치수가 1:1이면 일반 패널, 1:1이 아니면 두께 패널이다.
+    /// 더 짧은 치수축이 X이면 세로형, Y이면 가로형 두께 패널이다.
     /// </summary>
     private static void ClassifyThicknessPanels(
         IEnumerable<PanelGroup> panels
@@ -1908,36 +1912,87 @@ internal static class Program_V2
     {
         foreach (PanelGroup panel in panels)
         {
-            // 수정 전 수집된 기준 폴리선 크기를 사용한다.
-            double width = panel.BasePolyline.Width;
-            double height = panel.BasePolyline.Height;
-            double longSide = Math.Max(width, height);
-            double shortSide = Math.Min(width, height);
-
-            panel.AspectRatio =
-                shortSide > 0.000001
-                    ? longSide / shortSide
-                    : 0.0;
-
-            double minimumAspectRatio =
-                width <= 100.0 && height <= 100.0
-                    ? 1.5
-                    : 2.0;
-
-
-            // FindPanelGroups에서 먼저 두께 패널로 확정한 결과를 유지한다.
-            if (!panel.IsThicknessPanel)
+            if (!TryGetPanelAxisDimensions(
+                    panel,
+                    out DimensionValueInfo? horizontalDimension,
+                    out DimensionValueInfo? verticalDimension))
             {
+                panel.IsThicknessPanel = false;
                 panel.ThicknessDirection = ThicknessPanelDirection.None;
+                panel.AspectRatio = 0.0;
                 continue;
             }
 
-            panel.ThicknessDirection =
-                width > height
-                    ? ThicknessPanelDirection.Horizontal
-                    : ThicknessPanelDirection.Vertical;
+            double horizontalValue = horizontalDimension!.Value;
+            double verticalValue = verticalDimension!.Value;
+
+            double normalizedHorizontal = Math.Round(
+                horizontalValue,
+                6,
+                MidpointRounding.AwayFromZero
+            );
+            double normalizedVertical = Math.Round(
+                verticalValue,
+                6,
+                MidpointRounding.AwayFromZero
+            );
+
+            double longSide = Math.Max(
+                normalizedHorizontal,
+                normalizedVertical
+            );
+            double shortSide = Math.Min(
+                normalizedHorizontal,
+                normalizedVertical
+            );
+
+            panel.AspectRatio =
+                shortSide > 0.0
+                    ? longSide / shortSide
+                    : 0.0;
+
+            panel.IsThicknessPanel =
+                normalizedHorizontal != normalizedVertical;
+
+            if (!panel.IsThicknessPanel)
+            {
+                panel.ThicknessDirection = ThicknessPanelDirection.None;
+            }
+            else if (normalizedHorizontal < normalizedVertical)
+            {
+                // 가로 치수가 두께값인 50 x 70 패널: 좌우에 놓이는 세로형.
+                panel.ThicknessDirection = ThicknessPanelDirection.Vertical;
+            }
+            else
+            {
+                // 세로 치수가 두께값인 70 x 50 패널: 위아래에 놓이는 가로형.
+                panel.ThicknessDirection = ThicknessPanelDirection.Horizontal;
+            }
 
         }
+    }
+
+    private static bool TryGetPanelAxisDimensions(
+        PanelGroup panel,
+        out DimensionValueInfo? horizontalDimension,
+        out DimensionValueInfo? verticalDimension
+    )
+    {
+        List<DimensionValueInfo> dimensions =
+            GetPanelDimensionValues(panel);
+
+        horizontalDimension = dimensions
+            .Where(x => x.Direction == DimensionDirection.Horizontal)
+            .OrderByDescending(x => x.Value)
+            .FirstOrDefault();
+
+        verticalDimension = dimensions
+            .Where(x => x.Direction == DimensionDirection.Vertical)
+            .OrderByDescending(x => x.Value)
+            .FirstOrDefault();
+
+        return horizontalDimension != null &&
+               verticalDimension != null;
     }
 
     private static bool IsWhiteChiguPolyline(
@@ -2288,6 +2343,8 @@ internal static class Program_V2
             return null;
         }
 
+        // 두께값은 외곽 폴리선 크기나 +15 보정으로 추정하지 않고,
+        // 치수 기반 분류에서 결정된 짧은 축의 실제 치수값을 사용한다.
         return GetPanelDimensionValues(panel)
             .Where(x => x.Direction == shortDirection)
             .OrderByDescending(x => x.Value)
@@ -3028,12 +3085,16 @@ internal static class Program_V2
 
             double panelWidthDelta;
             double panelHeightDelta;
+            double dimensionWidthDelta;
+            double dimensionHeightDelta;
 
             double panelThicknessDelta = 0.0;
+            double requestedThicknessDelta = 0.0;
+            double? panelCurrentThickness = null;
 
             if (panel.IsThicknessPanel && input.TargetThickness.HasValue)
             {
-                double? panelCurrentThickness =
+                panelCurrentThickness =
                     panelCurrentThicknesses.TryGetValue(
                         panel,
                         out double? ownThickness)
@@ -3045,9 +3106,11 @@ internal static class Program_V2
 
                 if (panelCurrentThickness.HasValue)
                 {
-                    panelThicknessDelta =
+                    requestedThicknessDelta =
                         input.TargetThickness.Value -
                         panelCurrentThickness.Value;
+
+                    panelThicknessDelta = requestedThicknessDelta;
                 }
             }
 
@@ -3055,16 +3118,36 @@ internal static class Program_V2
             {
                 panelWidthDelta = widthDelta;
                 panelHeightDelta = heightDelta;
+                dimensionWidthDelta = widthDelta;
+                dimensionHeightDelta = heightDelta;
             }
             else if (panel.ThicknessDirection == ThicknessPanelDirection.Horizontal)
             {
                 panelWidthDelta = widthDelta;
                 panelHeightDelta = panelThicknessDelta;
+                dimensionWidthDelta = widthDelta;
+                dimensionHeightDelta = requestedThicknessDelta;
+
+                panelHeightDelta = GetSafeThicknessGeometryDelta(
+                    panel.BasePolyline.Height,
+                    panelHeightDelta,
+                    panelCurrentThickness,
+                    input.TargetThickness
+                );
             }
             else if (panel.ThicknessDirection == ThicknessPanelDirection.Vertical)
             {
                 panelWidthDelta = panelThicknessDelta;
                 panelHeightDelta = heightDelta;
+                dimensionWidthDelta = requestedThicknessDelta;
+                dimensionHeightDelta = heightDelta;
+
+                panelWidthDelta = GetSafeThicknessGeometryDelta(
+                    panel.BasePolyline.Width,
+                    panelWidthDelta,
+                    panelCurrentThickness,
+                    input.TargetThickness
+                );
             }
             else
             {
@@ -3075,6 +3158,8 @@ internal static class Program_V2
                 panel,
                 panelWidthDelta,
                 panelHeightDelta,
+                dimensionWidthDelta,
+                dimensionHeightDelta,
                 processedHandles
             );
 
@@ -3098,6 +3183,58 @@ internal static class Program_V2
             vertex16TargetWidth,
             vertex16TargetHeight
         );
+    }
+
+    /// <summary>
+    /// 표시 치수 변화량을 실제 외곽에 그대로 적용하면 크기가 0 이하가 되는
+    /// 특수 두께판은 현재 외곽/표시 치수 비율로 실제 외곽을 계산한다.
+    /// 표시 치수 자체는 요청 변화량을 그대로 사용하므로 목표값을 유지한다.
+    /// </summary>
+    private static double GetSafeThicknessGeometryDelta(
+        double currentGeometrySize,
+        double requestedDelta,
+        double? currentDimensionValue,
+        double? targetDimensionValue
+    )
+    {
+        const double minimumGeometrySize = 0.001;
+
+        double additiveTarget = currentGeometrySize + requestedDelta;
+
+        if (additiveTarget > minimumGeometrySize)
+        {
+            return requestedDelta;
+        }
+
+        if (!currentDimensionValue.HasValue ||
+            !targetDimensionValue.HasValue ||
+            currentDimensionValue.Value <= 0.0 ||
+            targetDimensionValue.Value <= 0.0)
+        {
+            throw new Exception(
+                "두께 패널의 목표 외곽 크기가 0 이하입니다. " +
+                $"현재 외곽={currentGeometrySize:0.###}, " +
+                $"변화량={requestedDelta:0.###}"
+            );
+        }
+
+        double proportionalTarget =
+            currentGeometrySize *
+            targetDimensionValue.Value /
+            currentDimensionValue.Value;
+
+        if (!double.IsFinite(proportionalTarget) ||
+            proportionalTarget <= minimumGeometrySize)
+        {
+            throw new Exception(
+                "두께 패널의 비율 계산 결과가 0 이하입니다. " +
+                $"현재 외곽={currentGeometrySize:0.###}, " +
+                $"현재 치수={currentDimensionValue.Value:0.###}, " +
+                $"목표 치수={targetDimensionValue.Value:0.###}"
+            );
+        }
+
+        return proportionalTarget - currentGeometrySize;
     }
 
     /// <summary>
@@ -3262,6 +3399,8 @@ internal static class Program_V2
         PanelGroup panel,
         double widthDelta,
         double heightDelta,
+        double dimensionWidthDelta,
+        double dimensionHeightDelta,
         ISet<string> processedHandles
     )
     {
@@ -3291,6 +3430,13 @@ internal static class Program_V2
             oldBounds.MinY - heightDelta / 2.0,
             oldBounds.MaxX + widthDelta / 2.0,
             oldBounds.MaxY + heightDelta / 2.0
+        );
+
+        DimensionBounds newDimensionBounds = new(
+            oldBounds.MinX - dimensionWidthDelta / 2.0,
+            oldBounds.MinY - dimensionHeightDelta / 2.0,
+            oldBounds.MaxX + dimensionWidthDelta / 2.0,
+            oldBounds.MaxY + dimensionHeightDelta / 2.0
         );
 
         ResizePolylineFromCenter(
@@ -3329,7 +3475,7 @@ internal static class Program_V2
                 ResizeDimensionByBounds(
                     dimension,
                     oldBounds,
-                    newBounds
+                    newDimensionBounds
                 );
 
                 continue;
@@ -5324,26 +5470,14 @@ internal static class Program_V2
         string outputPath
     )
     {
-        // 수정된 원본 문서를 직접 저장하지 않고, 새 문서에 형상·문자·치수를
-        // 복제해 Handle/Owner와 시스템 객체를 처음부터 정상 등록한다.
-        CadDocument cleanDocument =
-            CreateCleanOutputDocument(document);
+        // 인식·크기 계산이 끝난 작업 문서의 최종 상태만 Snapshot/Plan으로
+        // 넘긴다. Builder는 Model Space 엔티티를 Clone하지 않고 새 객체로
+        // 재작성하므로 원본 Handle/Owner/치수 익명 블록이 따라오지 않는다.
+        DrawingSnapshot snapshot = DrawingSnapshot.Capture(document);
+        DrawingPlan plan = DrawingPlan.Create(snapshot);
 
-        NormalizeGeneratedDimensions(cleanDocument);
-        NormalizeEntityVisibility(cleanDocument);
-        ValidateEntitiesBeforeSave(cleanDocument);
-
-        // 새 CadDocument를 만든 직후 제거하면 후속 Layout 처리 과정에서
-        // Paper Space Viewport가 다시 생길 수 있다. 실제 저장 직전에
-        // 마지막으로 제거해야 DWG에 잘못된 Viewport가 기록되지 않는다.
-        RemoveGeneratedViewports(cleanDocument);
-
-        using DwgWriter writer = new(
-            outputPath,
-            cleanDocument
-        );
-
-        writer.Write();
+        DwgDocumentBuilder builder = new();
+        builder.Save(plan, outputPath);
     }
 
     /// <summary>
@@ -7074,7 +7208,7 @@ internal static class Program_V2
         public double Bulge { get; init; }
     }
 
-    private static bool IsThicknessPanelBase(
+    private static bool IsNonSquarePolylineSearchCandidate(
         EntityData panelBase
     )
     {
@@ -7082,23 +7216,24 @@ internal static class Program_V2
         double width = panelBase.Width;
         double height = panelBase.Height;
 
-        double longSide = Math.Max(width, height);
-        double shortSide = Math.Min(width, height);
-
-        if (shortSide <= 0.000001)
+        if (width <= 0.000001 || height <= 0.000001)
         {
             return false;
         }
 
-        double ratio = longSide / shortSide;
+        // 이 함수는 패널 탐색 순서를 위한 후보 선별에만 사용한다.
+        // 최종 두께 패널 판정과 방향 결정에는 이 값을 사용하지 않는다.
+        double normalizedWidth = Math.Round(
+            width,
+            6,
+            MidpointRounding.AwayFromZero
+        );
+        double normalizedHeight = Math.Round(
+            height,
+            6,
+            MidpointRounding.AwayFromZero
+        );
 
-        double minimumAspectRatio =
-            width <= 100.0 &&
-            height <= 100.0
-                ? 1.5
-                : 2.0;
-
-        return ratio >= minimumAspectRatio &&
-               ratio < 11.0;
+        return normalizedWidth != normalizedHeight;
     }
 }
