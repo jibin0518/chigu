@@ -853,11 +853,31 @@ internal sealed class DwgDocumentBuilder
 
     private static void UpdateDisplayBounds(CadDocument document)
     {
+        List<Entity> focusEntities = document.Entities
+            .Where(entity =>
+                string.Equals(
+                    entity.Layer?.Name,
+                    "치수",
+                    StringComparison.OrdinalIgnoreCase
+                ) ||
+                string.Equals(
+                    entity.Layer?.Name,
+                    "치구",
+                    StringComparison.OrdinalIgnoreCase
+                ))
+            .ToList();
+
+        // 지정 레이어가 없는 예외적인 도면은 화면 정보가 비지 않도록
+        // 기존처럼 Model Space 전체 객체를 사용한다.
+        IEnumerable<Entity> boundsEntities = focusEntities.Count > 0
+            ? focusEntities
+            : document.Entities;
+
         bool hasBounds = false;
         XYZ min = XYZ.Zero;
         XYZ max = XYZ.Zero;
 
-        foreach (Entity entity in document.Entities)
+        foreach (Entity entity in boundsEntities)
         {
             try
             {
