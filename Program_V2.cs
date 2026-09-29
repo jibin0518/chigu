@@ -259,7 +259,7 @@ internal static class Program_V2
     {
         var context = LoadDwgProcessingContext(
             request.InputPath,
-            true
+            request.DebugOutputEnabled
         );
 
         CadDocument document = context.Document;
@@ -286,7 +286,8 @@ internal static class Program_V2
                 resizeInput,
                 request.LayoutTargets,
                 request.NormalPanelGap,
-                request.ThicknessPanelGap
+                request.ThicknessPanelGap,
+                request.ThicknessDeleteThreshold
             );
         }
         else
@@ -298,7 +299,8 @@ internal static class Program_V2
                 currentValues,
                 resizeInput,
                 request.NormalPanelGap,
-                request.ThicknessPanelGap
+                request.ThicknessPanelGap,
+                request.ThicknessDeleteThreshold
             );
         }
 
@@ -344,7 +346,8 @@ internal static class Program_V2
         CurrentDimensionValues currentValues,
         ResizeInput resizeInput,
         double normalPanelGap,
-        double thicknessPanelGap
+        double thicknessPanelGap,
+        double thicknessDeleteThreshold
     )
     {
         double effectiveTargetThickness =
@@ -352,7 +355,7 @@ internal static class Program_V2
             currentValues.Thickness ??
             double.PositiveInfinity;
 
-        if (effectiveTargetThickness <= 35.0)
+        if (effectiveTargetThickness <= thicknessDeleteThreshold)
         {
             RemoveThicknessPanelGroups(drawingData, panelGroups);
         }
@@ -398,7 +401,8 @@ internal static class Program_V2
         ResizeInput globalResizeInput,
         IReadOnlyList<DwgLayoutResizeTarget> targets,
         double normalPanelGap,
-        double thicknessPanelGap
+        double thicknessPanelGap,
+        double thicknessDeleteThreshold
     )
     {
         List<RecognizedPanelContext> recognizedPanels =
@@ -473,9 +477,9 @@ internal static class Program_V2
                 double.PositiveInfinity;
 
             // 고급 설정에서 두께를 직접 입력했다면 그 값 자체가 목표이므로
-            // 35 이하 자동 삭제 규칙보다 우선한다.
+            // 설정한 높이 이하 자동 삭제 규칙보다 우선한다.
             if (!target.TargetThickness.HasValue &&
-                effectiveTargetThickness <= 35.0)
+                effectiveTargetThickness <= thicknessDeleteThreshold)
             {
                 List<PanelGroup> panelsBeforeRemoval =
                     layoutPanelGroups.ToList();
@@ -524,7 +528,7 @@ internal static class Program_V2
                 globalCurrentValues.Thickness ??
                 double.PositiveInfinity;
 
-            if (effectiveGlobalThickness <= 35.0)
+            if (effectiveGlobalThickness <= thicknessDeleteThreshold)
             {
                 List<PanelGroup> panelsBeforeRemoval =
                     defaultPanelGroups.ToList();
@@ -620,7 +624,6 @@ internal static class Program_V2
 
         if (saveReports)
         {
-            // TXT 보고서 출력 비활성화
             string directory =
                 Path.GetDirectoryName(dwgPath)
                 ?? throw new Exception("선택한 DWG 파일의 폴더를 찾지 못했습니다.");
@@ -628,21 +631,21 @@ internal static class Program_V2
             string fileName =
                 Path.GetFileNameWithoutExtension(dwgPath);
 
-            // SaveEntityReport(
-            //     drawingData,
-            //     Path.Combine(
-            //         directory,
-            //         $"{fileName}_objects_v2.txt"
-            //     )
-            // );
+            SaveEntityReport(
+                drawingData,
+                Path.Combine(
+                    directory,
+                    $"{fileName}_objects_v2.txt"
+                )
+            );
 
-            // SavePanelGroupReport(
-            //     panelGroups,
-            //     Path.Combine(
-            //         directory,
-            //         $"{fileName}_panels_v2.txt"
-            //     )
-            // );
+            SavePanelGroupReport(
+                panelGroups,
+                Path.Combine(
+                    directory,
+                    $"{fileName}_panels_v2.txt"
+                )
+            );
         }
 
         CurrentDimensionValues currentValues =
@@ -710,7 +713,7 @@ internal static class Program_V2
                 panelGroups
             );
 
-            // 크기 수정 전에 바깥 사각형 안에 닫힌 3~8꼭짓점 도형이 있는
+            // 크기 수정 전에 바깥 사각형 안에 닫힌 4·8꼭짓점 도형이 있는
             // 패널과 그 안의
             // 16꼭짓점 패널 관계를 기억한다. 재정렬할 때 둘을 같이 이동시킨다.
             Dictionary<PanelGroup, List<PanelGroup>>
@@ -1382,7 +1385,9 @@ internal static class Program_V2
         // 여기서는 폴리선 외곽 크기로 두께 패널을 확정하지 않는다.
         // 실제 두께 패널 여부와 방향은 모든 패널에 가로/세로 치수를
         // 배정한 뒤 ClassifyThicknessPanels에서 치수값으로 결정한다.
-        List<EntityData> priorityPanelBases = allWhiteChiguPolylines
+        // 다른 흰색 폴리선 안에 들어가 allPanelBases에서 제외된 내부 도형을
+        // 비정사각형이라는 이유로 독립 패널 후보에 다시 넣지 않는다.
+        List<EntityData> priorityPanelBases = allPanelBases
             .Where(IsNonSquarePolylineSearchCandidate)
             .OrderBy(x => x.MinX)
             .ThenByDescending(x => x.MaxY)
@@ -1427,7 +1432,7 @@ internal static class Program_V2
                 panelBase.Entity is Circle;
 
             // 다른 사각형 안에 들어 있지 않은 16꼭짓점만 독립 객체로 본다.
-            // 바깥 사각형과 내부 3~8꼭짓점 도형을 가진 패널 안의
+            // 바깥 사각형과 내부 4·8꼭짓점 도형을 가진 패널 안의
             // 16꼭짓점은 외부 치수를 가져오지 않는다.
             bool isIndependentVertex16Panel =
                 isVertex16Panel &&
@@ -1910,7 +1915,14 @@ internal static class Program_V2
         IEnumerable<PanelGroup> panels
     )
     {
-        foreach (PanelGroup panel in panels)
+        List<PanelGroup> panelList = panels.ToList();
+
+        Dictionary<PanelGroup, (
+            DimensionValueInfo Horizontal,
+            DimensionValueInfo Vertical
+        )> axisDimensions = new();
+
+        foreach (PanelGroup panel in panelList)
         {
             if (!TryGetPanelAxisDimensions(
                     panel,
@@ -1923,8 +1935,23 @@ internal static class Program_V2
                 continue;
             }
 
-            double horizontalValue = horizontalDimension!.Value;
-            double verticalValue = verticalDimension!.Value;
+            axisDimensions[panel] = (
+                horizontalDimension!,
+                verticalDimension!
+            );
+        }
+
+        foreach (PanelGroup panel in panelList)
+        {
+            if (!axisDimensions.TryGetValue(
+                    panel,
+                    out var panelDimensions))
+            {
+                continue;
+            }
+
+            double horizontalValue = panelDimensions.Horizontal.Value;
+            double verticalValue = panelDimensions.Vertical.Value;
 
             double normalizedHorizontal = Math.Round(
                 horizontalValue,
@@ -1951,8 +1978,25 @@ internal static class Program_V2
                     ? longSide / shortSide
                     : 0.0;
 
+            // X/Y가 다른 모든 사각형을 두께 패널로 처리하면,
+            // 200x200 원본을 220x210으로 수정한 뒤 다시 열었을 때
+            // 정상 메인 패널까지 두께 패널로 오인식한다.
+            //
+            // 두께 패널은 다음 조건을 모두 만족할 때만 확정한다.
+            // 1. 닫힌 4꼭짓점 사각형
+            // 2. X/Y 치수가 정확히 1:1이 아님
+            // 3. 긴 치수축과 중심축을 공유하면서 반대 축이 더 큰
+            //    메인/일반 패널이 존재함(상·하 또는 좌·우 보조판 관계)
             panel.IsThicknessPanel =
-                normalizedHorizontal != normalizedVertical;
+                normalizedHorizontal != normalizedVertical &&
+                IsClosedFourVertexRectangle(panel.BasePolyline) &&
+                HasMatchingMainPanelForThickness(
+                    panel,
+                    normalizedHorizontal,
+                    normalizedVertical,
+                    panelList,
+                    axisDimensions
+                );
 
             if (!panel.IsThicknessPanel)
             {
@@ -1970,6 +2014,96 @@ internal static class Program_V2
             }
 
         }
+    }
+
+    /// <summary>
+    /// X/Y가 다른 패널이 메인 패널 주변의 실제 두께 보조판인지 확인한다.
+    /// 치수 비교 자체에는 허용 오차를 두지 않고 소수점 6자리 정규화 값을
+    /// 그대로 비교한다. 중심축 비교의 작은 오차는 DWG 좌표 반올림만 허용한다.
+    /// </summary>
+    private static bool HasMatchingMainPanelForThickness(
+        PanelGroup candidate,
+        double candidateHorizontal,
+        double candidateVertical,
+        IReadOnlyList<PanelGroup> panels,
+        IReadOnlyDictionary<PanelGroup, (
+            DimensionValueInfo Horizontal,
+            DimensionValueInfo Vertical
+        )> axisDimensions
+    )
+    {
+        const double centerAlignmentTolerance = 1.0;
+
+        bool horizontalThicknessPanel =
+            candidateHorizontal > candidateVertical;
+
+        foreach (PanelGroup host in panels)
+        {
+            if (ReferenceEquals(candidate, host) ||
+                !axisDimensions.TryGetValue(
+                    host,
+                    out var hostDimensions))
+            {
+                continue;
+            }
+
+            double hostHorizontal = Math.Round(
+                hostDimensions.Horizontal.Value,
+                6,
+                MidpointRounding.AwayFromZero
+            );
+
+            double hostVertical = Math.Round(
+                hostDimensions.Vertical.Value,
+                6,
+                MidpointRounding.AwayFromZero
+            );
+
+            // 보조판보다 실제 외곽 면적이 큰 패널만 메인 후보로 사용한다.
+            double candidateArea =
+                candidate.BasePolyline.Width *
+                candidate.BasePolyline.Height;
+
+            double hostArea =
+                host.BasePolyline.Width *
+                host.BasePolyline.Height;
+
+            if (hostArea <= candidateArea)
+            {
+                continue;
+            }
+
+            if (horizontalThicknessPanel)
+            {
+                // 위·아래 두께판: 메인과 가로 치수 및 X 중심축이 같고,
+                // 메인의 세로 치수가 두께값보다 커야 한다.
+                if (hostHorizontal == candidateHorizontal &&
+                    hostVertical > candidateVertical &&
+                    Math.Abs(
+                        host.BasePolyline.CenterBoxX -
+                        candidate.BasePolyline.CenterBoxX
+                    ) <= centerAlignmentTolerance)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                // 좌·우 두께판: 메인과 세로 치수 및 Y 중심축이 같고,
+                // 메인의 가로 치수가 두께값보다 커야 한다.
+                if (hostVertical == candidateVertical &&
+                    hostHorizontal > candidateHorizontal &&
+                    Math.Abs(
+                        host.BasePolyline.CenterBoxY -
+                        candidate.BasePolyline.CenterBoxY
+                    ) <= centerAlignmentTolerance)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool TryGetPanelAxisDimensions(
@@ -3165,7 +3299,7 @@ internal static class Program_V2
 
         }
 
-        // 원이 없고 바깥 사각형 안에 닫힌 3~8꼭짓점 도형이 있으면,
+        // 원이 없고 바깥 사각형 안에 닫힌 4·8꼭짓점 도형이 있으면,
         // 두 도형의 가로/세로 크기 차이를 재생성 여유값으로 사용한다.
         // 재생성 크기 = 목표값 - 두 도형 크기 차이 - 4.5 - 4.5 - 0.5
         // 해당 패널이 없으면 재생성 크기 = 목표값 - 21
@@ -3588,7 +3722,7 @@ internal static class Program_V2
     /// - 원(CIRCLE)이 하나도 없음
     /// - 치수와 텍스트 개수는 무관
     /// - 바깥 기준은 닫힌 4꼭짓점 사각형
-    /// - 그 안에 완전히 포함된 닫힌 3~8꼭짓점 폴리선이 하나 이상 있음
+    /// - 그 안에 완전히 포함된 닫힌 4·8꼭짓점 폴리선이 하나 이상 있음
     ///
     /// 기준 패널이 있으면:
     /// X = 목표 X - 바깥/안쪽 도형 가로 크기 차이 - 4.5 - 4.5 - 0.5
@@ -3632,7 +3766,7 @@ internal static class Program_V2
             EntityData? innerPolyline = panel.Entities
                 .Where(entity =>
                     !ReferenceEquals(entity, panel.BasePolyline))
-                .Where(IsClosedPolylineWithAtMost8Vertices)
+                .Where(IsClosedInnerPanelShape)
                 .Where(entity => IsCompletelyInside(
                     entity,
                     panel.BasePolyline,
@@ -3653,10 +3787,10 @@ internal static class Program_V2
             }
 
             DimensionBounds firstBounds =
-                GetCurrentBounds(panel.BasePolyline.Entity);
+                GetPolylineVertexBounds(panel.BasePolyline.Entity);
 
             DimensionBounds secondBounds =
-                GetCurrentBounds(innerPolyline.Entity);
+                GetPolylineVertexBounds(innerPolyline.Entity);
 
             double firstWidth =
                 firstBounds.MaxX - firstBounds.MinX;
@@ -3739,7 +3873,11 @@ internal static class Program_V2
         };
     }
 
-    private static bool IsClosedPolylineWithAtMost8Vertices(
+    /// <summary>
+    /// 바깥 사각형 안의 내부 패널 형상으로 허용할 폴리선인지 확인한다.
+    /// 현재 도면 규칙에 따라 닫힌 4꼭짓점 또는 8꼭짓점만 인정한다.
+    /// </summary>
+    private static bool IsClosedInnerPanelShape(
         EntityData entity
     )
     {
@@ -3747,13 +3885,13 @@ internal static class Program_V2
         {
             LwPolyline polyline =>
                 polyline.IsClosed &&
-                polyline.Vertices.Count >= 3 &&
-                polyline.Vertices.Count <= 8,
+                (polyline.Vertices.Count == 4 ||
+                 polyline.Vertices.Count == 8),
 
             Polyline2D polyline =>
                 polyline.IsClosed &&
-                polyline.Vertices.Count >= 3 &&
-                polyline.Vertices.Count <= 8,
+                (polyline.Vertices.Count == 4 ||
+                 polyline.Vertices.Count == 8),
 
             _ => false
         };
@@ -3873,8 +4011,12 @@ internal static class Program_V2
             );
         }
 
+        // GetBoundingBox()는 벌지 호가 직선보다 바깥으로 튀어나온 지점까지
+        // 패널의 끝으로 계산한다. 16꼭짓점 패널의 크기와 중심은 호 끝이
+        // 아니라 좌우/상하 직선이 놓인 꼭짓점(사용자가 보는 빨간 선)을
+        // 기준으로 해야 하므로 꼭짓점 좌표만 사용한다.
         DimensionBounds oldPanelBounds =
-            GetCurrentBounds(oldPolyline);
+            GetPolylineVertexBounds(oldPolyline);
 
         // 16꼭짓점 패널의 재생성 외곽은 다른 패널을 참조하지 않는다.
         // GetVertex16TargetSize에서 계산한 목표 X/Y를 그대로 사용한다.
@@ -4283,7 +4425,7 @@ internal static class Program_V2
             return false;
         }
 
-        if (!IsClosedPolylineWithAtMost8Vertices(entity))
+        if (!IsClosedInnerPanelShape(entity))
         {
             return false;
         }
@@ -4294,7 +4436,7 @@ internal static class Program_V2
             return false;
         }
 
-        // 닫힌 3~8꼭짓점 폴리선의 실제 외곽이
+        // 닫힌 4·8꼭짓점 폴리선의 실제 외곽이
         // 바깥 기준 사각형 안에 완전히 들어간 경우만 내부 도형으로 본다.
         return IsCompletelyInside(
             entity,
@@ -4316,6 +4458,18 @@ internal static class Program_V2
         switch (data.Entity)
         {
             case LwPolyline polyline:
+                if (polyline.Vertices.Count == 8 &&
+                    polyline.Vertices.Any(vertex =>
+                        Math.Abs(vertex.Bulge) > tolerance))
+                {
+                    ResizeEightVertexPolylineKeepingArcSizes(
+                        polyline,
+                        widthDelta,
+                        heightDelta
+                    );
+                    break;
+                }
+
                 foreach (LwPolyline.Vertex vertex in polyline.Vertices)
                 {
                     double x = vertex.Location.X;
@@ -4375,6 +4529,100 @@ internal static class Program_V2
                 throw new Exception(
                     $"패널 기준 객체가 폴리선이 아닙니다. Handle={data.Handle}"
                 );
+        }
+    }
+
+    /// <summary>
+    /// 호가 포함된 8꼭짓점 폴리선은 호 구간의 두 끝점을 한 쌍으로
+    /// 같은 거리만큼 이동한다. 따라서 Bulge, 현 길이 및 호 반지름은
+    /// 변하지 않고 호 전체가 이동하며, 사이의 직선 구간만 늘어나거나 줄어든다.
+    /// </summary>
+    private static void ResizeEightVertexPolylineKeepingArcSizes(
+        LwPolyline polyline,
+        double widthDelta,
+        double heightDelta
+    )
+    {
+        const double tolerance = 0.000001;
+
+        double centerX = (
+            polyline.Vertices.Min(vertex => vertex.Location.X) +
+            polyline.Vertices.Max(vertex => vertex.Location.X)
+        ) / 2.0;
+
+        double centerY = (
+            polyline.Vertices.Min(vertex => vertex.Location.Y) +
+            polyline.Vertices.Max(vertex => vertex.Location.Y)
+        ) / 2.0;
+
+        Dictionary<int, (double MoveX, double MoveY)> arcMoves = new();
+
+        for (int index = 0; index < polyline.Vertices.Count; index++)
+        {
+            LwPolyline.Vertex start = polyline.Vertices[index];
+
+            if (Math.Abs(start.Bulge) <= tolerance)
+            {
+                continue;
+            }
+
+            int endIndex = (index + 1) % polyline.Vertices.Count;
+            LwPolyline.Vertex end = polyline.Vertices[endIndex];
+
+            double arcCenterX =
+                (start.Location.X + end.Location.X) / 2.0;
+
+            double arcCenterY =
+                (start.Location.Y + end.Location.Y) / 2.0;
+
+            var move = (
+                MoveX: GetDirectionalMove(
+                    arcCenterX,
+                    centerX,
+                    widthDelta
+                ),
+                MoveY: GetDirectionalMove(
+                    arcCenterY,
+                    centerY,
+                    heightDelta
+                )
+            );
+
+            arcMoves[index] = move;
+            arcMoves[endIndex] = move;
+        }
+
+        for (int index = 0; index < polyline.Vertices.Count; index++)
+        {
+            LwPolyline.Vertex vertex = polyline.Vertices[index];
+
+            double moveX;
+            double moveY;
+
+            if (arcMoves.TryGetValue(index, out var arcMove))
+            {
+                moveX = arcMove.MoveX;
+                moveY = arcMove.MoveY;
+            }
+            else
+            {
+                moveX = GetDirectionalMove(
+                    vertex.Location.X,
+                    centerX,
+                    widthDelta
+                );
+
+                moveY = GetDirectionalMove(
+                    vertex.Location.Y,
+                    centerY,
+                    heightDelta
+                );
+            }
+
+            vertex.Location = new XY(
+                vertex.Location.X + moveX,
+                vertex.Location.Y + moveY
+            );
         }
     }
 
@@ -4966,7 +5214,7 @@ internal static class Program_V2
     }
 
     /// <summary>
-    /// 바깥 사각형과 내부의 닫힌 3~8꼭짓점 폴리선을 함께 가진 패널 안에
+    /// 바깥 사각형과 내부의 닫힌 4·8꼭짓점 폴리선을 함께 가진 패널 안에
     /// 완전히 들어 있는
     /// 독립 16꼭짓점 패널을 찾아 원래 바깥 패널에 연결한다.
     /// 연결된 16꼭짓점 패널은 재정렬 시 독립적으로 밖으로 빠지지 않고
@@ -4989,7 +5237,7 @@ internal static class Program_V2
                 IsClosedFourVertexRectangle(panel.BasePolyline) &&
                 panel.Entities.Any(entity =>
                     !ReferenceEquals(entity, panel.BasePolyline) &&
-                    IsClosedPolylineWithAtMost8Vertices(entity) &&
+                    IsClosedInnerPanelShape(entity) &&
                     IsCompletelyInside(
                         entity,
                         panel.BasePolyline,
@@ -5338,6 +5586,36 @@ internal static class Program_V2
             box.Max.X,
             box.Max.Y
         );
+    }
+
+    /// <summary>
+    /// 폴리선의 벌지 호 외곽을 제외하고 꼭짓점 좌표만으로 범위를 계산한다.
+    /// 16꼭짓점 패널에서 호의 돌출 끝이 아니라 직선 끝을 크기 기준으로
+    /// 사용할 때 호출한다. 폴리선이 아니거나 꼭짓점이 없으면 일반 외곽을 쓴다.
+    /// </summary>
+    private static DimensionBounds GetPolylineVertexBounds(Entity entity)
+    {
+        switch (entity)
+        {
+            case LwPolyline polyline when polyline.Vertices.Count > 0:
+                return new DimensionBounds(
+                    polyline.Vertices.Min(vertex => vertex.Location.X),
+                    polyline.Vertices.Min(vertex => vertex.Location.Y),
+                    polyline.Vertices.Max(vertex => vertex.Location.X),
+                    polyline.Vertices.Max(vertex => vertex.Location.Y)
+                );
+
+            case Polyline2D polyline when polyline.Vertices.Count > 0:
+                return new DimensionBounds(
+                    polyline.Vertices.Min(vertex => vertex.Location.X),
+                    polyline.Vertices.Min(vertex => vertex.Location.Y),
+                    polyline.Vertices.Max(vertex => vertex.Location.X),
+                    polyline.Vertices.Max(vertex => vertex.Location.Y)
+                );
+
+            default:
+                return GetCurrentBounds(entity);
+        }
     }
 
     private static void MoveEntity(

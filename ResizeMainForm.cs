@@ -29,11 +29,15 @@ internal sealed class ResizeMainForm : Form
     private readonly Dictionary<string, List<UiSavedAdvancedLayoutValue>>
         _advancedLayoutValuesByFilePath =
             new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _debugOutputFilePaths =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly ToolTip _inputSettingsToolTip = new();
     private string? _displayedLayoutFilePath;
     private bool _restoringAdvancedLayoutValues;
     private double _normalPanelGap = 100.0;
     private double _thicknessPanelGap = 30.0;
+    private double _thicknessDeleteThreshold = 35.0;
+    private InputFileSettingsForm? _inputFileSettingsForm;
 
     private static string UiStateSettingsFile => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -360,6 +364,13 @@ internal sealed class ResizeMainForm : Form
 
     private void InputSettingsButton_Click(object? sender, EventArgs e)
     {
+        if (_inputFileSettingsForm is { IsDisposed: false })
+        {
+            _inputFileSettingsForm.Activate();
+            _inputFileSettingsForm.BringToFront();
+            return;
+        }
+
         CacheDisplayedAdvancedLayoutValues();
 
         DataGridViewRow? selectedRow = GetSelectedRow(InputFilesGrid);
@@ -408,12 +419,15 @@ internal sealed class ResizeMainForm : Form
                 ? fileValues.Select(value => value.Copy()).ToList()
                 : new List<UiSavedAdvancedLayoutValue>();
 
-        using InputFileSettingsForm settingsForm = new(
+        InputFileSettingsForm settingsForm = new(
             _normalPanelGap,
             _thicknessPanelGap,
+            _thicknessDeleteThreshold,
             selectedFilePath,
             layoutSizes,
-            savedAdvancedValues
+            savedAdvancedValues,
+            !string.IsNullOrWhiteSpace(selectedFilePath) &&
+                _debugOutputFilePaths.Contains(selectedFilePath)
         );
 
         if (Icon != null)
@@ -421,13 +435,28 @@ internal sealed class ResizeMainForm : Form
             settingsForm.Icon = Icon;
         }
 
-        if (settingsForm.ShowDialog(this) != DialogResult.OK)
+        _inputFileSettingsForm = settingsForm;
+        settingsForm.SettingsSaved += (_, _) =>
+            ApplyInputFileSettings(settingsForm);
+        settingsForm.FormClosed += (_, _) =>
         {
-            return;
-        }
+            if (ReferenceEquals(_inputFileSettingsForm, settingsForm))
+            {
+                _inputFileSettingsForm = null;
+            }
+        };
+        settingsForm.Show(this);
+    }
 
+    private void ApplyInputFileSettings(
+        InputFileSettingsForm settingsForm
+    )
+    {
+        string? selectedFilePath = settingsForm.SelectedFilePath;
         _normalPanelGap = settingsForm.NormalPanelGap;
         _thicknessPanelGap = settingsForm.ThicknessPanelGap;
+        _thicknessDeleteThreshold =
+            settingsForm.ThicknessDeleteThreshold;
 
         if (!string.IsNullOrWhiteSpace(selectedFilePath))
         {
@@ -441,6 +470,15 @@ internal sealed class ResizeMainForm : Form
             else
             {
                 _advancedLayoutValuesByFilePath.Remove(selectedFilePath);
+            }
+
+            if (settingsForm.DebugOutputEnabled)
+            {
+                _debugOutputFilePaths.Add(selectedFilePath);
+            }
+            else
+            {
+                _debugOutputFilePaths.Remove(selectedFilePath);
             }
 
             // 기존에 숨겨진 고급 설정 입력값이 방금 저장한 값을
@@ -1212,11 +1250,14 @@ internal sealed class ResizeMainForm : Form
                 TargetThickness = ConversionThicknessTextBox.Text.Trim(),
                 NormalPanelGap = _normalPanelGap,
                 ThicknessPanelGap = _thicknessPanelGap,
+                ThicknessDeleteThreshold = _thicknessDeleteThreshold,
                 AdvancedLayoutValues =
                     _advancedLayoutValuesByFilePath
                         .SelectMany(pair => pair.Value)
                         .Select(value => value.Copy())
                         .ToList(),
+                DebugOutputFilePaths =
+                    _debugOutputFilePaths.ToList(),
                 InputFiles = CaptureGridRows(InputFilesGrid),
                 ConvertedFiles = CaptureGridRows(TargetFilesGrid),
                 SelectedInputPath = InputFilesGrid.CurrentRow?.Tag as string,
@@ -1299,6 +1340,17 @@ internal sealed class ResizeMainForm : Form
                 fileValues.Add(value.Copy());
             }
 
+            _debugOutputFilePaths.Clear();
+            foreach (string filePath in
+                state.DebugOutputFilePaths ??
+                Enumerable.Empty<string>())
+            {
+                if (!string.IsNullOrWhiteSpace(filePath))
+                {
+                    _debugOutputFilePaths.Add(filePath);
+                }
+            }
+
             RestoreGridRows(InputFilesGrid, state.InputFiles);
             RestoreGridRows(TargetFilesGrid, state.ConvertedFiles);
             InputFileSearchTextBox.Text =
@@ -1320,6 +1372,11 @@ internal sealed class ResizeMainForm : Form
             _thicknessPanelGap = IsValidGap(state.ThicknessPanelGap)
                 ? state.ThicknessPanelGap!.Value
                 : 30.0;
+            _thicknessDeleteThreshold = IsValidGap(
+                state.ThicknessDeleteThreshold
+            )
+                ? state.ThicknessDeleteThreshold!.Value
+                : 35.0;
 
             DataGridViewRow? selectedInputRow =
                 GetSelectedRow(InputFilesGrid);
@@ -2063,14 +2120,44 @@ internal sealed class ResizeMainForm : Form
         {
             ClearCurrentSizeBoxes();
             ClearConversionSizeBoxes();
+            RefreshOpenInputSettings(null);
             return;
         }
 
         CurrentWidthTextBox.Text = GetCellText(row, "Width");
         CurrentHeightTextBox.Text = GetCellText(row, "Height");
         CurrentThicknessTextBox.Text = GetCellText(row, "Thickness");
-        SetLayoutSizeDisplay(row.Tag as string);
+        string? selectedFilePath = row.Tag as string;
+        SetLayoutSizeDisplay(selectedFilePath);
         SetConversionSizeBoxes(row);
+        RefreshOpenInputSettings(selectedFilePath);
+    }
+
+    private void RefreshOpenInputSettings(string? selectedFilePath)
+    {
+        if (_inputFileSettingsForm is not { IsDisposed: false } settingsForm)
+        {
+            return;
+        }
+
+        List<DwgLayoutSizeSnapshot> layoutSizes =
+            GetCachedLayoutSizes(selectedFilePath) ?? new();
+        List<UiSavedAdvancedLayoutValue> savedAdvancedValues =
+            !string.IsNullOrWhiteSpace(selectedFilePath) &&
+            _advancedLayoutValuesByFilePath.TryGetValue(
+                selectedFilePath,
+                out List<UiSavedAdvancedLayoutValue>? fileValues
+            )
+                ? fileValues.Select(value => value.Copy()).ToList()
+                : new List<UiSavedAdvancedLayoutValue>();
+
+        settingsForm.UpdateSelectedFile(
+            selectedFilePath,
+            layoutSizes,
+            savedAdvancedValues,
+            !string.IsNullOrWhiteSpace(selectedFilePath) &&
+                _debugOutputFilePaths.Contains(selectedFilePath)
+        );
     }
 
     private void TargetFilesGrid_SelectionChanged(
@@ -2518,6 +2605,10 @@ internal sealed class ResizeMainForm : Form
                             TargetThickness = targetThickness,
                             NormalPanelGap = _normalPanelGap,
                             ThicknessPanelGap = _thicknessPanelGap,
+                            ThicknessDeleteThreshold =
+                                _thicknessDeleteThreshold,
+                            DebugOutputEnabled =
+                                _debugOutputFilePaths.Contains(inputPath),
                             LayoutTargets =
                                 ReadAdvancedLayoutTargetsForFile(
                                     inputPath,
@@ -3490,7 +3581,7 @@ internal sealed class ResizeMainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 3,
             BackColor = CardBackground
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
@@ -4092,26 +4183,49 @@ internal sealed class InputFileSettingsForm : Form
 {
     private readonly TextBox _normalPanelGapTextBox;
     private readonly TextBox _thicknessPanelGapTextBox;
+    private readonly TextBox _thicknessDeleteThresholdTextBox;
     private readonly CheckBox _useFileAdvancedSettingsCheckBox;
+    private readonly CheckBox _debugOutputCheckBox;
     private readonly List<LayoutSizeInputRow> _fileLayoutRows = new();
-    private readonly string? _selectedFilePath;
+    private readonly Dictionary<string, List<UiSavedAdvancedLayoutValue>>
+        _draftAdvancedValuesByFilePath = new(
+            StringComparer.OrdinalIgnoreCase
+        );
+    private readonly Dictionary<string, bool>
+        _draftAdvancedEnabledByFilePath = new(
+            StringComparer.OrdinalIgnoreCase
+        );
+    private readonly Dictionary<string, bool>
+        _draftDebugEnabledByFilePath = new(
+            StringComparer.OrdinalIgnoreCase
+        );
+    private Label _selectedFileNameLabel = null!;
+    private TableLayoutPanel _fileRowsLayout = null!;
+    private string? _selectedFilePath;
 
     public double NormalPanelGap { get; private set; }
     public double ThicknessPanelGap { get; private set; }
+    public double ThicknessDeleteThreshold { get; private set; }
+    public string? SelectedFilePath => _selectedFilePath;
     public bool UseFileAdvancedSettings { get; private set; }
+    public bool DebugOutputEnabled { get; private set; }
     public List<UiSavedAdvancedLayoutValue> AdvancedLayoutValues
         { get; private set; } = new();
+    public event EventHandler? SettingsSaved;
 
     public InputFileSettingsForm(
         double normalPanelGap,
         double thicknessPanelGap,
+        double thicknessDeleteThreshold,
         string? selectedFilePath,
         IReadOnlyList<DwgLayoutSizeSnapshot> layoutSizes,
-        IReadOnlyList<UiSavedAdvancedLayoutValue> savedAdvancedValues
+        IReadOnlyList<UiSavedAdvancedLayoutValue> savedAdvancedValues,
+        bool debugOutputEnabled
     )
     {
         NormalPanelGap = normalPanelGap;
         ThicknessPanelGap = thicknessPanelGap;
+        ThicknessDeleteThreshold = thicknessDeleteThreshold;
         _selectedFilePath = selectedFilePath;
         Text = "입력 파일 설정";
         StartPosition = FormStartPosition.CenterParent;
@@ -4172,10 +4286,10 @@ internal sealed class InputFileSettingsForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 3,
+            RowCount = 4,
             BackColor = Color.White,
             Padding = new Padding(8, 8, 8, 4),
-            MinimumSize = new Size(390, 160)
+            MinimumSize = new Size(390, 208)
         };
         settingsLayout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Absolute, 180F)
@@ -4190,11 +4304,16 @@ internal sealed class InputFileSettingsForm : Form
             new RowStyle(SizeType.Absolute, 48F)
         );
         settingsLayout.RowStyles.Add(
+            new RowStyle(SizeType.Absolute, 48F)
+        );
+        settingsLayout.RowStyles.Add(
             new RowStyle(SizeType.Percent, 100F)
         );
 
         _normalPanelGapTextBox = CreateGapTextBox(normalPanelGap);
         _thicknessPanelGapTextBox = CreateGapTextBox(thicknessPanelGap);
+        _thicknessDeleteThresholdTextBox =
+            CreateGapTextBox(thicknessDeleteThreshold);
 
         settingsLayout.Controls.Add(
             CreateSettingsLabel("나머지 패널 간격"),
@@ -4208,16 +4327,26 @@ internal sealed class InputFileSettingsForm : Form
             1
         );
         settingsLayout.Controls.Add(_thicknessPanelGapTextBox, 1, 1);
+        settingsLayout.Controls.Add(
+            CreateSettingsLabel("높이 삭제 기준"),
+            0,
+            2
+        );
+        settingsLayout.Controls.Add(
+            _thicknessDeleteThresholdTextBox,
+            1,
+            2
+        );
 
         Label helpLabel = new()
         {
-            Text = "패널 재배치 시 도면 단위로 적용됩니다.",
+            Text = "목표 높이가 삭제 기준 이하이면 두께 패널을 삭제합니다.",
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.TopLeft,
             ForeColor = Color.FromArgb(92, 101, 116),
             Margin = new Padding(3, 8, 3, 0)
         };
-        settingsLayout.Controls.Add(helpLabel, 0, 2);
+        settingsLayout.Controls.Add(helpLabel, 0, 3);
         settingsLayout.SetColumnSpan(helpLabel, 2);
 
         generalSettingsGroup.Controls.Add(settingsLayout);
@@ -4232,6 +4361,29 @@ internal sealed class InputFileSettingsForm : Form
             useFileAdvancedSettingsCheckBox;
         UpdateFileAdvancedInputsEnabled();
 
+        GroupBox developerSettingsGroup = new()
+        {
+            Text = "개발자",
+            Dock = DockStyle.Fill,
+            BackColor = Color.White,
+            ForeColor = Color.FromArgb(31, 41, 55),
+            Padding = new Padding(22, 14, 14, 12),
+            Margin = new Padding(0, 0, 0, 12)
+        };
+
+        _debugOutputCheckBox = new CheckBox
+        {
+            Text = "디버깅 TXT 파일 생성",
+            Checked = debugOutputEnabled,
+            Enabled = !string.IsNullOrWhiteSpace(_selectedFilePath),
+            Dock = DockStyle.Fill,
+            AutoSize = false,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Cursor = Cursors.Hand,
+            Margin = new Padding(0)
+        };
+        developerSettingsGroup.Controls.Add(_debugOutputCheckBox);
+
         int advancedSettingsHeight = Math.Max(
             190,
             125 + (layoutSizes.Count * 38)
@@ -4241,9 +4393,9 @@ internal sealed class InputFileSettingsForm : Form
         {
             Dock = DockStyle.Top,
             ColumnCount = 1,
-            RowCount = 2,
-            Height = 190 + advancedSettingsHeight,
-            MinimumSize = new Size(620, 190 + advancedSettingsHeight),
+            RowCount = 3,
+            Height = 328 + advancedSettingsHeight,
+            MinimumSize = new Size(620, 328 + advancedSettingsHeight),
             BackColor = Color.White,
             Margin = new Padding(0)
         };
@@ -4251,13 +4403,17 @@ internal sealed class InputFileSettingsForm : Form
             new ColumnStyle(SizeType.Percent, 100F)
         );
         settingsSectionsLayout.RowStyles.Add(
-            new RowStyle(SizeType.Absolute, 190F)
+            new RowStyle(SizeType.Absolute, 238F)
         );
         settingsSectionsLayout.RowStyles.Add(
             new RowStyle(SizeType.Absolute, advancedSettingsHeight)
         );
+        settingsSectionsLayout.RowStyles.Add(
+            new RowStyle(SizeType.Absolute, 90F)
+        );
         settingsSectionsLayout.Controls.Add(generalSettingsGroup, 0, 0);
         settingsSectionsLayout.Controls.Add(fileAdvancedSettingsGroup, 0, 1);
+        settingsSectionsLayout.Controls.Add(developerSettingsGroup, 0, 2);
 
         Panel settingsScrollHost = new()
         {
@@ -4265,7 +4421,7 @@ internal sealed class InputFileSettingsForm : Form
             AutoScroll = true,
             AutoScrollMinSize = new Size(
                 620,
-                190 + advancedSettingsHeight
+                328 + advancedSettingsHeight
             ),
             BackColor = Color.White,
             Margin = new Padding(0),
@@ -4298,7 +4454,6 @@ internal sealed class InputFileSettingsForm : Form
             Text = "취소",
             Dock = DockStyle.Right,
             Width = 110,
-            DialogResult = DialogResult.Cancel,
             FlatStyle = FlatStyle.Flat,
             BackColor = Color.FromArgb(238, 242, 247),
             ForeColor = Color.FromArgb(31, 73, 135),
@@ -4313,6 +4468,7 @@ internal sealed class InputFileSettingsForm : Form
         };
         cancelButton.FlatAppearance.BorderColor =
             Color.FromArgb(205, 211, 220);
+        cancelButton.Click += (_, _) => Close();
 
         Button restoreDefaultsButton = new()
         {
@@ -4357,10 +4513,11 @@ internal sealed class InputFileSettingsForm : Form
     {
         DialogResult result = MessageBox.Show(
             this,
-            "범용 간격을 기본값으로 되돌리고\n" +
+            "범용 설정을 기본값으로 되돌리고\n" +
             "현재 선택 파일의 개별 설정을 모두 지우시겠습니까?\n\n" +
             "나머지 패널 간격: 100\n" +
-            "두께판 간격: 30",
+            "두께판 간격: 30\n" +
+            "높이 삭제 기준: 35",
             "기본값 복원",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question,
@@ -4376,8 +4533,11 @@ internal sealed class InputFileSettingsForm : Form
             100.0.ToString("0.###", CultureInfo.CurrentCulture);
         _thicknessPanelGapTextBox.Text =
             30.0.ToString("0.###", CultureInfo.CurrentCulture);
+        _thicknessDeleteThresholdTextBox.Text =
+            35.0.ToString("0.###", CultureInfo.CurrentCulture);
 
         _useFileAdvancedSettingsCheckBox.Checked = false;
+        _debugOutputCheckBox.Checked = false;
 
         foreach (LayoutSizeInputRow row in _fileLayoutRows)
         {
@@ -4441,7 +4601,7 @@ internal sealed class InputFileSettingsForm : Form
         useFileAdvancedSettingsCheckBox.CheckedChanged +=
             UseFileAdvancedSettingsCheckBox_CheckedChanged;
 
-        Label fileNameLabel = new()
+        _selectedFileNameLabel = new Label
         {
             Text = string.IsNullOrWhiteSpace(_selectedFilePath)
                 ? "선택된 DWG 파일 없음"
@@ -4474,7 +4634,7 @@ internal sealed class InputFileSettingsForm : Form
             Padding = new Padding(0)
         };
 
-        TableLayoutPanel rowsLayout = new()
+        _fileRowsLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
@@ -4486,46 +4646,165 @@ internal sealed class InputFileSettingsForm : Form
             Padding = new Padding(0),
             GrowStyle = TableLayoutPanelGrowStyle.AddRows
         };
-        rowsLayout.ColumnStyles.Add(
+        _fileRowsLayout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Absolute, 105F)
         );
-        rowsLayout.ColumnStyles.Add(
+        _fileRowsLayout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Percent, 33.333F)
         );
-        rowsLayout.ColumnStyles.Add(
+        _fileRowsLayout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Absolute, 20F)
         );
-        rowsLayout.ColumnStyles.Add(
+        _fileRowsLayout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Percent, 33.333F)
         );
-        rowsLayout.ColumnStyles.Add(
+        _fileRowsLayout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Absolute, 20F)
         );
-        rowsLayout.ColumnStyles.Add(
+        _fileRowsLayout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Percent, 33.333F)
         );
 
-        if (layoutSizes.Count == 0)
+        PopulateFileAdvancedRows(layoutSizes, savedAdvancedValues);
+
+        layout.Controls.Add(useFileAdvancedSettingsCheckBox, 0, 0);
+        layout.Controls.Add(_selectedFileNameLabel, 0, 1);
+        layout.Controls.Add(helpLabel, 0, 2);
+        rowsScrollPanel.Controls.Add(_fileRowsLayout);
+        layout.Controls.Add(rowsScrollPanel, 0, 3);
+        group.Controls.Add(layout);
+
+        return group;
+    }
+
+    public void UpdateSelectedFile(
+        string? selectedFilePath,
+        IReadOnlyList<DwgLayoutSizeSnapshot> layoutSizes,
+        IReadOnlyList<UiSavedAdvancedLayoutValue> savedAdvancedValues,
+        bool debugOutputEnabled
+    )
+    {
+        if (string.Equals(
+                _selectedFilePath,
+                selectedFilePath,
+                StringComparison.OrdinalIgnoreCase
+            ))
         {
-            Label messageLabel = new()
-            {
-                Text = string.IsNullOrWhiteSpace(_selectedFilePath)
-                    ? "왼쪽 파일 목록에서 DWG 파일을 선택하세요."
-                    : "선택한 파일에서 인식된 치구 패널이 없습니다.",
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleCenter,
-                ForeColor = Color.FromArgb(92, 101, 116),
-                Margin = new Padding(0)
-            };
-            rowsLayout.RowCount = 1;
-            rowsLayout.RowStyles.Add(
-                new RowStyle(SizeType.Absolute, 45F)
-            );
-            rowsLayout.Controls.Add(messageLabel, 0, 0);
-            rowsLayout.SetColumnSpan(messageLabel, 6);
+            return;
         }
-        else
+
+        CaptureCurrentFileDraft();
+        _selectedFilePath = selectedFilePath;
+
+        IReadOnlyList<UiSavedAdvancedLayoutValue> valuesToDisplay =
+            !string.IsNullOrWhiteSpace(selectedFilePath) &&
+            _draftAdvancedValuesByFilePath.TryGetValue(
+                selectedFilePath,
+                out List<UiSavedAdvancedLayoutValue>? draftValues
+            )
+                ? draftValues
+                : savedAdvancedValues;
+
+        _selectedFileNameLabel.Text =
+            string.IsNullOrWhiteSpace(selectedFilePath)
+                ? "선택된 DWG 파일 없음"
+                : $"파일: {Path.GetFileName(selectedFilePath)}";
+
+        bool hasValues = valuesToDisplay.Any(value =>
+            !string.IsNullOrWhiteSpace(value.Width) ||
+            !string.IsNullOrWhiteSpace(value.Height) ||
+            !string.IsNullOrWhiteSpace(value.Thickness));
+        bool advancedEnabled =
+            !string.IsNullOrWhiteSpace(selectedFilePath) &&
+            _draftAdvancedEnabledByFilePath.TryGetValue(
+                selectedFilePath,
+                out bool draftAdvancedEnabled
+            )
+                ? draftAdvancedEnabled
+                : hasValues;
+
+        _useFileAdvancedSettingsCheckBox.Enabled =
+            !string.IsNullOrWhiteSpace(selectedFilePath) &&
+            layoutSizes.Count > 0;
+        _useFileAdvancedSettingsCheckBox.Checked =
+            _useFileAdvancedSettingsCheckBox.Enabled && advancedEnabled;
+
+        _debugOutputCheckBox.Enabled =
+            !string.IsNullOrWhiteSpace(selectedFilePath);
+        _debugOutputCheckBox.Checked =
+            !string.IsNullOrWhiteSpace(selectedFilePath) &&
+            _draftDebugEnabledByFilePath.TryGetValue(
+                selectedFilePath,
+                out bool draftDebugEnabled
+            )
+                ? draftDebugEnabled
+                : debugOutputEnabled;
+
+        PopulateFileAdvancedRows(layoutSizes, valuesToDisplay);
+        UpdateFileAdvancedInputsEnabled();
+    }
+
+    private void CaptureCurrentFileDraft()
+    {
+        if (string.IsNullOrWhiteSpace(_selectedFilePath))
         {
+            return;
+        }
+
+        string filePath = _selectedFilePath;
+        _draftAdvancedValuesByFilePath[filePath] =
+            _fileLayoutRows.Select(row =>
+                new UiSavedAdvancedLayoutValue
+                {
+                    FilePath = filePath,
+                    LayoutName = row.LayoutName,
+                    Sequence = row.Sequence,
+                    Width = row.WidthTextBox.Text,
+                    Height = row.HeightTextBox.Text,
+                    Thickness = row.ThicknessTextBox.Text
+                }
+            ).ToList();
+        _draftAdvancedEnabledByFilePath[filePath] =
+            _useFileAdvancedSettingsCheckBox.Checked;
+        _draftDebugEnabledByFilePath[filePath] =
+            _debugOutputCheckBox.Checked;
+    }
+
+    private void PopulateFileAdvancedRows(
+        IReadOnlyList<DwgLayoutSizeSnapshot> layoutSizes,
+        IReadOnlyList<UiSavedAdvancedLayoutValue> savedAdvancedValues
+    )
+    {
+        _fileRowsLayout.SuspendLayout();
+
+        try
+        {
+            _fileRowsLayout.Controls.Clear();
+            _fileRowsLayout.RowStyles.Clear();
+            _fileRowsLayout.RowCount = 0;
+            _fileLayoutRows.Clear();
+
+            if (layoutSizes.Count == 0)
+            {
+                Label messageLabel = new()
+                {
+                    Text = string.IsNullOrWhiteSpace(_selectedFilePath)
+                        ? "왼쪽 파일 목록에서 DWG 파일을 선택하세요."
+                        : "선택한 파일에서 인식된 치구 패널이 없습니다.",
+                    Dock = DockStyle.Fill,
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    ForeColor = Color.FromArgb(92, 101, 116),
+                    Margin = new Padding(0)
+                };
+                _fileRowsLayout.RowCount = 1;
+                _fileRowsLayout.RowStyles.Add(
+                    new RowStyle(SizeType.Absolute, 45F)
+                );
+                _fileRowsLayout.Controls.Add(messageLabel, 0, 0);
+                _fileRowsLayout.SetColumnSpan(messageLabel, 6);
+                return;
+            }
+
             Dictionary<string, int> nameCounts = layoutSizes
                 .GroupBy(
                     size => size.LayoutName,
@@ -4542,7 +4821,6 @@ internal sealed class InputFileSettingsForm : Form
                 string displayName = nameCounts[size.LayoutName] > 1
                     ? $"{size.LayoutName} {size.Sequence}"
                     : size.LayoutName;
-
                 UiSavedAdvancedLayoutValue? saved =
                     savedAdvancedValues.FirstOrDefault(value =>
                         value.Sequence == size.Sequence &&
@@ -4553,22 +4831,17 @@ internal sealed class InputFileSettingsForm : Form
                         ));
 
                 AddFileLayoutRow(
-                    rowsLayout,
+                    _fileRowsLayout,
                     size,
                     displayName,
                     saved
                 );
             }
         }
-
-        layout.Controls.Add(useFileAdvancedSettingsCheckBox, 0, 0);
-        layout.Controls.Add(fileNameLabel, 0, 1);
-        layout.Controls.Add(helpLabel, 0, 2);
-        rowsScrollPanel.Controls.Add(rowsLayout);
-        layout.Controls.Add(rowsScrollPanel, 0, 3);
-        group.Controls.Add(layout);
-
-        return group;
+        finally
+        {
+            _fileRowsLayout.ResumeLayout(true);
+        }
     }
 
     private void AddFileLayoutRow(
@@ -4714,6 +4987,11 @@ internal sealed class InputFileSettingsForm : Form
                 _thicknessPanelGapTextBox.Text,
                 "두께판 간격",
                 out double thicknessPanelGap
+            ) ||
+            !TryReadGap(
+                _thicknessDeleteThresholdTextBox.Text,
+                "높이 삭제 기준",
+                out double thicknessDeleteThreshold
             ))
         {
             return;
@@ -4721,6 +4999,10 @@ internal sealed class InputFileSettingsForm : Form
 
         NormalPanelGap = normalPanelGap;
         ThicknessPanelGap = thicknessPanelGap;
+        ThicknessDeleteThreshold = thicknessDeleteThreshold;
+        DebugOutputEnabled =
+            _debugOutputCheckBox.Checked &&
+            !string.IsNullOrWhiteSpace(_selectedFilePath);
         UseFileAdvancedSettings =
             _useFileAdvancedSettingsCheckBox.Checked &&
             !string.IsNullOrWhiteSpace(_selectedFilePath) &&
@@ -4741,7 +5023,7 @@ internal sealed class InputFileSettingsForm : Form
                 }
             ).ToList()
             : new List<UiSavedAdvancedLayoutValue>();
-        DialogResult = DialogResult.OK;
+        SettingsSaved?.Invoke(this, EventArgs.Empty);
         Close();
     }
 
@@ -4860,6 +5142,8 @@ internal sealed class DwgConversionRequest
     public double? TargetThickness { get; init; }
     public double NormalPanelGap { get; init; } = 100.0;
     public double ThicknessPanelGap { get; init; } = 30.0;
+    public double ThicknessDeleteThreshold { get; init; } = 35.0;
+    public bool DebugOutputEnabled { get; init; }
     public IReadOnlyList<DwgLayoutResizeTarget> LayoutTargets { get; init; } =
         Array.Empty<DwgLayoutResizeTarget>();
 }
@@ -4895,8 +5179,10 @@ internal sealed class UiSavedState
     public string? TargetThickness { get; init; }
     public double? NormalPanelGap { get; init; }
     public double? ThicknessPanelGap { get; init; }
+    public double? ThicknessDeleteThreshold { get; init; }
     public List<UiSavedAdvancedLayoutValue>? AdvancedLayoutValues
         { get; init; }
+    public List<string>? DebugOutputFilePaths { get; init; }
     public List<UiSavedFileRow>? InputFiles { get; init; }
     public List<UiSavedFileRow>? ConvertedFiles { get; init; }
     public string? SelectedInputPath { get; init; }
