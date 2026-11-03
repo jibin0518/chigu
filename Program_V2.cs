@@ -3,35 +3,60 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Globalization;
-using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.IO;
-using ACadSharp.Objects;
-using ACadSharp.Tables;
 using CSMath;
 
 namespace DwgAutoResize;
 
 /// <summary>
-/// DWG 자동 수정 프로그램 버전 2의 초기 기반 코드.
-///
-/// 현재 포함된 기능:
-/// 1. DWG 파일 선택 UI
-/// 2. DWG 파일 읽기
-/// 3. 모든 Model Space 객체의 종류, 레이어, Handle, 좌표 및 크기 수집
-/// 4. 객체 정보 TXT 보고서 저장
-/// 5. DWG 저장 전 기본 객체 검증
-/// 6. 수정된 문서를 새 DWG로 저장하는 공통 함수
-///
-/// 패널 탐색, 크기 변경, 볼트 구멍 처리, 치수 처리 및 재배치는
-/// 버전 2 규칙에 맞춰 이후 새로 추가한다.
+/// WinForms의 도면 분석·크기 변경 요청을 처리한다.
+/// 패널 인식, 형상 수정, 재배치를 수행한 뒤 DwgOutputPipeline으로 저장한다.
 /// </summary>
 internal static class Program_V2
 {
+    /// <summary>
+    /// 현재 사용하는 인식·가공 계산 기준. 길이와 반지름은 도면 단위(mm).
+    /// 같은 숫자라도 의미가 다르면 별도 이름을 사용한다.
+    /// 계산식의 뺄셈 순서와 반올림 방식은 기존 동작을 유지한다.
+    /// </summary>
+    private static class Rules
+    {
+        // 패널 인식 및 좌표 비교
+        public const double GeometryEpsilon = 0.000001;
+        public const double ContainmentTolerance = 0.001;
+        public const double PanelSearchMargin = 30.0;
+        public const double MinimumDimensionSearchMargin = 60.0;
+        public const double ThicknessCenterAlignmentTolerance = 1.0;
+        public const double DimensionDefinitionPointWeight = 0.15;
+        public const int DimensionComparisonDecimals = 6;
+
+        // 모서리 구멍: 기존 배율 계산 후 반지름을 이 간격으로 반올림
+        public const double CornerHoleRadiusStep = 2.5;
+        public const double MinimumCornerHoleRadius = 5.0;
+        public const int MaximumCornerHoleCount = 4;
+        public const int MinimumCornerHoleCount = 2;
+
+        // 16꼭짓점: 연결 호 반지름 = 주 호 반지름 - 연결 여유
+        public const double Vertex16ConnectionOffset = 4.5;
+        public const double Vertex16SizeAllowance = 0.5;
+        public const double Vertex16FallbackSideInset = 18.0;
+        public const double QuarterArcBulge = 0.4142135623730950488;
+
+        // 볼트 중심 원: 짧은 목표 변에서 양쪽 여유와 지름 여유를 차감
+        public const double BoltCenteredCircleSideInset = 18.0;
+        public const double BoltCenteredCircleBorderInset = 10.0;
+        public const double BoltCenteredCircleDiameterAllowance = 0.5;
+
+        public const double MinimumThicknessGeometrySize = 0.001;
+        public const double BoltHoleClearanceWarningThreshold = 3.9;
+        public const int MaximumDisplayedClearanceWarnings = 30;
+    }
+
     [STAThread]
     private static void Main()
     {
@@ -389,7 +414,7 @@ internal static class Program_V2
             resizeInput.TargetHeight
         );
 
-        ShowBoltHoleClearanceWarnings(panelGroups, 3.9);
+        ShowBoltHoleClearanceWarnings(panelGroups, Rules.BoltHoleClearanceWarningThreshold);
     }
 
     private static void ApplyLayoutSpecificResizes(
@@ -581,7 +606,7 @@ internal static class Program_V2
             );
         }
 
-        ShowBoltHoleClearanceWarnings(activePanelGroups, 3.9);
+        ShowBoltHoleClearanceWarnings(activePanelGroups, Rules.BoltHoleClearanceWarningThreshold);
     }
 
     private static (
@@ -609,7 +634,7 @@ internal static class Program_V2
 
         List<PanelGroup> panelGroups = FindPanelGroups(
             drawingData,
-            30.0
+            Rules.PanelSearchMargin
         );
 
         ClassifyThicknessPanels(panelGroups);
@@ -658,221 +683,6 @@ internal static class Program_V2
             originalNestedVertex16Bindings,
             currentValues
         );
-    }
-
-    /*
-     * 이전 단일 파일 선택/입력창 기반 Main 흐름은 UI 일괄 처리 방식으로 교체했다.
-     * 실제 도면 수정 규칙은 ConvertDwgFileFromUi에서 동일한 순서로 호출한다.
-     */
-    private static void LegacySingleFileMainRemoved()
-    {
-        try
-        {
-            string? dwgPath = SelectDwgFile();
-
-            if (string.IsNullOrWhiteSpace(dwgPath))
-            {
-                return;
-            }
-
-            CadDocument document = DwgReader.Read(dwgPath);
-
-            DrawingData drawingData = ReadDrawingData(document);
-
-            string directory =
-                Path.GetDirectoryName(dwgPath)
-                ?? throw new Exception("선택한 DWG 파일의 폴더를 찾지 못했습니다.");
-
-            string fileName =
-                Path.GetFileNameWithoutExtension(dwgPath);
-
-            //도형 위치 출력 txt 파일
-            string reportPath = Path.Combine(
-                directory,
-                $"{fileName}_objects_v2.txt"
-            );
-
-            SaveEntityReport(
-                drawingData,
-                reportPath
-            );
-
-            // 패널 기준 객체:
-            // Layer="치구", POLYLINE 계열, 실제 표시 색상=흰색(ACI 7)
-            // 기준 폴리선의 외곽을 사방 30만큼 확장한 범위에
-            // 걸치는 모든 객체를 같은 패널로 묶는다.
-            List<PanelGroup> panelGroups = FindPanelGroups(
-                drawingData,
-                30.0
-            );
-
-            // 두께 패널은 도면에 있을 수도 있고 없을 수도 있다.
-            // 가로/세로 비율이 충분히 큰 패널만 선택적으로 두께 패널로 표시한다.
-            // 해당 조건을 만족하는 패널이 하나도 없어도 예외 없이 계속 진행한다.
-            ClassifyThicknessPanels(
-                panelGroups
-            );
-
-            // 크기 수정 전에 바깥 사각형 안에 닫힌 4·8꼭짓점 도형이 있는
-            // 패널과 그 안의
-            // 16꼭짓점 패널 관계를 기억한다. 재정렬할 때 둘을 같이 이동시킨다.
-            Dictionary<PanelGroup, List<PanelGroup>>
-                originalNestedVertex16Bindings =
-                    BindNestedVertex16Panels(
-                        panelGroups
-                            .Where(panel => !panel.IsThicknessPanel)
-                            .ToList()
-                    );
-
-            //패널안의 객체 출력 txt 파일
-            string panelReportPath = Path.Combine(
-                directory,
-                $"{fileName}_panels_v2.txt"
-            );
-
-            SavePanelGroupReport(
-                panelGroups,
-                panelReportPath
-            );
-
-            // 수정 UI에 표시할 현재값은 폴리선 크기가 아니라 DWG 치수값으로 읽는다.
-            // X/Y는 일반 패널 중 면적이 가장 큰 사각형 패널의 가로/세로 치수,
-            // 두께는 두께 패널에 포함된 짧은 방향 치수에서 가져온다.
-            CurrentDimensionValues currentValues =
-                ReadCurrentDimensionValues(panelGroups);
-
-            ResizeInput? resizeInput = ShowResizeInputDialog(
-                currentValues
-            );
-
-            if (resizeInput == null)
-            {
-                return;
-            }
-
-
-            // 목표 높이(두께)가 35 이하이면 두께 패널 묶음을 통째로 삭제한다.
-            // 기준 외곽뿐 아니라 빨간 박스, 치수 및 패널에 묶인 모든 객체를 제거하고
-            // 이후 크기 수정과 100 간격 재배치 대상에서도 제외한다.
-            double effectiveTargetThickness =
-                resizeInput.TargetThickness ??
-                currentValues.Thickness ??
-                double.PositiveInfinity;
-
-            bool thicknessPanelsRemoved =
-                effectiveTargetThickness <= 35.0;
-
-
-            if (thicknessPanelsRemoved)
-            {
-                RemoveThicknessPanelGroups(
-                    drawingData,
-                    panelGroups
-                );
-            }
-            // 흰색 치구 원 안에 볼트 구멍 레이어 원이 있는 관계를
-            // 도형 수정과 재배치 전에 기억한다.
-            List<ChiguCircleBoltBinding> chiguCircleBoltBindings =
-                FindChiguCircleBoltBindings(panelGroups);
-
-            ApplyPanelResize(
-                drawingData,
-                panelGroups,
-                currentValues,
-                resizeInput
-            );
-
-            // 패널 간격 계산에 수정된 치구 원 크기도 반영되게
-            // 재배치 전에 먼저 목표 지름과 볼트 중심을 적용한다.
-            ResizeChiguCirclesAroundBoltHoles(
-                chiguCircleBoltBindings,
-                resizeInput.TargetWidth,
-                resizeInput.TargetHeight
-            );
-
-            // 크기와 치수 수정이 끝난 뒤, 현재 패널 외곽 기준으로
-            // 왼쪽부터 패널 사이 간격을 정확히 100으로 재배치한다.
-            ArrangePanelGroupsWithGap(
-                panelGroups,
-                100.0,
-                30.0,
-                originalNestedVertex16Bindings
-            );
-
-            // 재배치가 모두 끝난 최종 볼트 구멍 중심을 기준으로
-            // 기존 흰색 치구 원의 중심과 지름을 다시 설정한다.
-            ResizeChiguCirclesAroundBoltHoles(
-                chiguCircleBoltBindings,
-                resizeInput.TargetWidth,
-                resizeInput.TargetHeight
-            );
-
-            ShowBoltHoleClearanceWarnings(
-                panelGroups,
-                3.9
-            );
-
-            string outputPath = Path.Combine(
-                directory,
-                $"{fileName}_{resizeInput.TargetWidth:0.###}x" +
-                $"{resizeInput.TargetHeight:0.###}" +
-                (resizeInput.TargetThickness.HasValue
-                    ? $"x{resizeInput.TargetThickness.Value:0.###}"
-                    : string.Empty) +
-                "_v2.dwg"
-            );
-
-            outputPath = GetAvailableOutputPath(outputPath);
-
-            SaveAsNewDwg(
-                document,
-                outputPath
-            );
-
-            MessageBox.Show(
-                "크기 및 치수 수정 완료\n\n" +
-                $"저장 위치: {outputPath}\n\n" +
-                $"X: {currentValues.Width:0.###} → {resizeInput.TargetWidth:0.###}\n" +
-                $"Y: {currentValues.Height:0.###} → {resizeInput.TargetHeight:0.###}\n" +
-                (thicknessPanelsRemoved
-                    ? "두께: 목표값 35 이하 — 두께 패널 삭제"
-                    : resizeInput.TargetThickness.HasValue && currentValues.Thickness.HasValue
-                        ? $"두께: {currentValues.Thickness.Value:0.###} → {resizeInput.TargetThickness.Value:0.###}"
-                        : "두께 패널 없음"),
-                "완료",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information
-            );
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(
-                ex.ToString(),
-                "오류",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error
-            );
-        }
-    }
-
-    /// <summary>
-    /// 사용자가 처리할 DWG 파일 하나를 선택한다.
-    /// </summary>
-    private static string? SelectDwgFile()
-    {
-        using OpenFileDialog dialog = new()
-        {
-            Title = "수정할 DWG 파일 선택",
-            Filter = "AutoCAD DWG 파일 (*.dwg)|*.dwg|모든 파일 (*.*)|*.*",
-            Multiselect = false,
-            CheckFileExists = true,
-            CheckPathExists = true,
-            RestoreDirectory = true
-        };
-
-        return dialog.ShowDialog() == DialogResult.OK
-            ? dialog.FileName
-            : null;
     }
 
     /// <summary>
@@ -1352,14 +1162,14 @@ internal static class Program_V2
             // 큰 흰색 치구 폴리선 내부의 원은 그 패널의 구성원이다.
             // 내부 원 하나를 별도 기준 패널로 중복 인식하지 않는다.
             .Where(circle => !allWhiteChiguPolylines.Any(outer =>
-                IsCompletelyInside(circle, outer, 0.001)
+                IsCompletelyInside(circle, outer, Rules.ContainmentTolerance)
             ))
             .Where(circle =>
                 IsWhiteChiguCircle(circle) ||
                 drawingData.Entities.Any(entity =>
                     !ReferenceEquals(entity, circle) &&
                     IsBoltHoleCircle(entity) &&
-                    IsEntityInsideCircle(entity, circle, 0.001)
+                    IsEntityInsideCircle(entity, circle, Rules.ContainmentTolerance)
                 )
             )
             .ToList();
@@ -1373,7 +1183,7 @@ internal static class Program_V2
                 IsVertex16PanelBase(candidate) ||
                 !allWhiteChiguPolylines.Any(other =>
                     !ReferenceEquals(candidate, other) &&
-                    IsCompletelyInside(candidate, other, 0.001)
+                    IsCompletelyInside(candidate, other, Rules.ContainmentTolerance)
                 )
             )
             .Concat(allCirclePanelBases)
@@ -1439,7 +1249,7 @@ internal static class Program_V2
                 !allWhiteChiguPolylines.Any(other =>
                     !ReferenceEquals(panelBase, other) &&
                     IsClosedFourVertexRectangle(other) &&
-                    IsCompletelyInside(panelBase, other, 0.001)
+                    IsCompletelyInside(panelBase, other, Rules.ContainmentTolerance)
                 );
 
             // 같은 기준 객체를 중복 등록하는 것만 막는다.
@@ -1466,7 +1276,7 @@ internal static class Program_V2
                 .Where(x =>
                     ReferenceEquals(x, panelBase) ||
                     (isCirclePanel &&
-                     IsEntityInsideCircle(x, panelBase, 0.001)) ||
+                     IsEntityInsideCircle(x, panelBase, Rules.ContainmentTolerance)) ||
                     (isIndependentVertex16Panel && x.Entity is Dimension) ||
                     (panelBaseHandles.Contains(x.Handle) &&
                      !IsVertex16PanelBase(x)) ||
@@ -1485,7 +1295,7 @@ internal static class Program_V2
                 .Where(x =>
                     !isVertex16Panel ||
                     ReferenceEquals(x, panelBase) ||
-                    IsCompletelyInside(x, panelBase, 0.001) ||
+                    IsCompletelyInside(x, panelBase, Rules.ContainmentTolerance) ||
                     (isIndependentVertex16Panel && x.Entity is Dimension)
                 )
                 // 원형 패널의 일반 구성원은 원 내부에 있는 객체만 포함한다.
@@ -1494,7 +1304,7 @@ internal static class Program_V2
                     !isCirclePanel ||
                     ReferenceEquals(x, panelBase) ||
                     x.Entity is Dimension ||
-                    IsEntityInsideCircle(x, panelBase, 0.001)
+                    IsEntityInsideCircle(x, panelBase, Rules.ContainmentTolerance)
                 )
                 // 기준 폴리선 자신은 포함한다.
                 // 다른 흰색 치구 폴리선은 기준 패널 안에 완전히 들어간
@@ -1503,8 +1313,8 @@ internal static class Program_V2
                     ReferenceEquals(x, panelBase) ||
                     !IsWhiteChiguPolyline(x) ||
                     (isCirclePanel
-                        ? IsEntityInsideCircle(x, panelBase, 0.001)
-                        : IsCompletelyInside(x, panelBase, 0.001))
+                        ? IsEntityInsideCircle(x, panelBase, Rules.ContainmentTolerance)
+                        : IsCompletelyInside(x, panelBase, Rules.ContainmentTolerance))
                 )
                 .GroupBy(x => x.Handle)
                 .Select(group => group.First())
@@ -1567,7 +1377,7 @@ internal static class Program_V2
                         IsEntityInsideCircle(
                             entity,
                             panelBase,
-                            0.001
+                            Rules.ContainmentTolerance
                         ))
                     .Select(entity => entity.Handle)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -1736,7 +1546,7 @@ internal static class Program_V2
         // 대형 도면은 치수선과 보조선이 패널 외곽에서 30보다 멀리
         // 떨어진 경우가 있어 기존 SearchMargin만 사용하면 좌우 두께판의
         // 가로/세로 치수 중 하나를 놓치고 독립 일반 패널로 오인한다.
-        const double minimumDimensionSearchMargin = 60.0;
+        const double minimumDimensionSearchMargin = Rules.MinimumDimensionSearchMargin;
         double dimensionSearchMargin = Math.Max(
             panel.SearchMargin,
             minimumDimensionSearchMargin
@@ -1765,7 +1575,7 @@ internal static class Program_V2
                 IsCompletelyInside(
                     panel.BasePolyline,
                     other,
-                    0.001
+                    Rules.ContainmentTolerance
                 )
             );
 
@@ -1775,7 +1585,7 @@ internal static class Program_V2
                IsCompletelyInside(
                    dimension,
                    panel.BasePolyline,
-                   0.001
+                   Rules.ContainmentTolerance
                );
     }
 
@@ -1804,7 +1614,7 @@ internal static class Program_V2
 
         return firstDistance +
                secondDistance +
-               definitionDistance * 0.15;
+               definitionDistance * Rules.DimensionDefinitionPointWeight;
     }
 
     private static double DistanceSquaredToPanelBounds(
@@ -1880,7 +1690,7 @@ internal static class Program_V2
         double shortSide =
             Math.Min(width, height);
 
-        if (shortSide <= 0.000001)
+        if (shortSide <= Rules.GeometryEpsilon)
         {
             return 0.0;
         }
@@ -1891,7 +1701,7 @@ internal static class Program_V2
     private static bool IsCompletelyInside(
         EntityData inner,
         EntityData outer,
-        double tolerance = 0.001
+        double tolerance = Rules.ContainmentTolerance
     )
     {
         if (!inner.HasBoundingBox || !outer.HasBoundingBox)
@@ -1955,12 +1765,12 @@ internal static class Program_V2
 
             double normalizedHorizontal = Math.Round(
                 horizontalValue,
-                6,
+                Rules.DimensionComparisonDecimals,
                 MidpointRounding.AwayFromZero
             );
             double normalizedVertical = Math.Round(
                 verticalValue,
-                6,
+                Rules.DimensionComparisonDecimals,
                 MidpointRounding.AwayFromZero
             );
 
@@ -2032,7 +1842,7 @@ internal static class Program_V2
         )> axisDimensions
     )
     {
-        const double centerAlignmentTolerance = 1.0;
+        const double centerAlignmentTolerance = Rules.ThicknessCenterAlignmentTolerance;
 
         bool horizontalThicknessPanel =
             candidateHorizontal > candidateVertical;
@@ -2049,13 +1859,13 @@ internal static class Program_V2
 
             double hostHorizontal = Math.Round(
                 hostDimensions.Horizontal.Value,
-                6,
+                Rules.DimensionComparisonDecimals,
                 MidpointRounding.AwayFromZero
             );
 
             double hostVertical = Math.Round(
                 hostDimensions.Vertical.Value,
-                6,
+                Rules.DimensionComparisonDecimals,
                 MidpointRounding.AwayFromZero
             );
 
@@ -2179,7 +1989,7 @@ internal static class Program_V2
     private static bool IsEntityInsideCircle(
         EntityData inner,
         EntityData outerCircleData,
-        double tolerance = 0.001
+        double tolerance = Rules.ContainmentTolerance
     )
     {
         if (outerCircleData.Entity is not Circle outerCircle)
@@ -2626,7 +2436,7 @@ internal static class Program_V2
             dimension.SecondPointY - dimension.FirstPointY
         );
 
-        const double tolerance = 0.000001;
+        const double tolerance = Rules.GeometryEpsilon;
 
         if (dx <= tolerance && dy <= tolerance)
         {
@@ -2638,476 +2448,6 @@ internal static class Program_V2
             : DimensionDirection.Vertical;
     }
 
-    private static ResizeInput? ShowResizeInputDialog(
-        CurrentDimensionValues current
-    )
-    {
-        using Form form = new()
-        {
-            Text = "수정할 크기 입력",
-            Width = 420,
-            Height = 350,
-            StartPosition = FormStartPosition.CenterScreen,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false,
-            MinimizeBox = false
-        };
-
-        Label currentLabel = new()
-        {
-            Left = 25,
-            Top = 20,
-            Width = 360,
-            Height = 42,
-            Text = current.Thickness.HasValue
-                ? $"현재 치수: {current.Width:0.###} x {current.Height:0.###} x {current.Thickness.Value:0.###}"
-                : $"현재 치수: {current.Width:0.###} x {current.Height:0.###} x 두께 패널 없음"
-        };
-
-        Label widthLabel = new()
-        {
-            Left = 25,
-            Top = 85,
-            Width = 110,
-            Text = "목표 X(가로)"
-        };
-
-        NumericUpDown widthInput = CreateSizeInput(
-            150,
-            80,
-            current.Width
-        );
-
-        Label heightLabel = new()
-        {
-            Left = 25,
-            Top = 130,
-            Width = 110,
-            Text = "목표 Y(세로)"
-        };
-
-        NumericUpDown heightInput = CreateSizeInput(
-            150,
-            125,
-            current.Height
-        );
-
-        Label thicknessLabel = new()
-        {
-            Left = 25,
-            Top = 175,
-            Width = 110,
-            Text = "목표 높이(두께)"
-        };
-
-        NumericUpDown thicknessInput = CreateSizeInput(
-            150,
-            170,
-            current.Thickness ?? 0.001
-        );
-
-        if (!current.Thickness.HasValue)
-        {
-            thicknessInput.Enabled = false;
-            thicknessLabel.Text = "두께 패널 없음";
-        }
-
-        Button okButton = new()
-        {
-            Left = 170,
-            Top = 245,
-            Width = 90,
-            Height = 34,
-            Text = "확인",
-            DialogResult = DialogResult.OK
-        };
-
-        Button cancelButton = new()
-        {
-            Left = 270,
-            Top = 245,
-            Width = 90,
-            Height = 34,
-            Text = "취소",
-            DialogResult = DialogResult.Cancel
-        };
-
-        form.Controls.AddRange(
-        [
-            currentLabel,
-            widthLabel,
-            widthInput,
-            heightLabel,
-            heightInput,
-            thicknessLabel,
-            thicknessInput,
-            okButton,
-            cancelButton
-        ]);
-
-        form.AcceptButton = okButton;
-        form.CancelButton = cancelButton;
-
-        if (form.ShowDialog() != DialogResult.OK)
-        {
-            return null;
-        }
-
-        return new ResizeInput
-        {
-            TargetWidth = (double)widthInput.Value,
-            TargetHeight = (double)heightInput.Value,
-            TargetThickness = current.Thickness.HasValue
-                ? (double)thicknessInput.Value
-                : null
-        };
-    }
-
-    private static NumericUpDown CreateSizeInput(
-        int left,
-        int top,
-        double currentValue
-    )
-    {
-        decimal safeValue = (decimal)Math.Clamp(
-            currentValue,
-            0.001,
-            1000000.0
-        );
-
-        return new NumericUpDown
-        {
-            Left = left,
-            Top = top,
-            Width = 210,
-            DecimalPlaces = 3,
-            Minimum = 0.001m,
-            Maximum = 1000000m,
-            Increment = 1m,
-            Value = safeValue
-        };
-    }
-
-
-
-    private sealed class BoltHoleCircleGroup
-    {
-        public required List<EntityData> Circles { get; init; }
-
-        public double CenterX => Circles[0].CenterX;
-        public double CenterY => Circles[0].CenterY;
-        public int CircleCount => Circles.Count;
-    }
-
-    /// <summary>
-    /// 한 패널의 같은 Y축 줄에 중심이 같은 볼트 구멍 그룹이 정확히 4개 있을 때 처리한다.
-    /// 중심당 원이 2개인 2·2·2·2 형식은 목표 가로 120을 기준으로,
-    /// 중심당 원이 3개인 3·3·3·3 형식은 목표 가로 140을 기준으로 처리한다.
-    /// 기준 이하이면 바깥 2그룹, 기준 초과이면 중심에 가까운 2그룹을
-    /// 삭제 후보로 모은다. 후보가 하나 이상이면 확인창을 한 번 표시하고,
-    /// 사용자가 '예'를 선택한 경우에만 실제 삭제한다.
-    /// </summary>
-    private static void SelectBoltHolePairsByTargetWidth(
-        DrawingData drawingData,
-        IReadOnlyList<PanelGroup> panelGroups,
-        double targetWidth,
-        double centerTolerance = 0.001,
-        double yTolerance = 0.001
-    )
-    {
-        List<(PanelGroup Panel, BoltHoleCircleGroup Group)>
-            deletionCandidates = new();
-
-        HashSet<string> candidateGroupKeys = new(
-            StringComparer.OrdinalIgnoreCase
-        );
-
-        foreach (PanelGroup panel in panelGroups)
-        {
-            List<EntityData> boltCircles = panel.Entities
-                .Where(entity =>
-                    string.Equals(
-                        entity.LayerName,
-                        "볼트 구멍",
-                        StringComparison.OrdinalIgnoreCase
-                    ))
-                .Where(entity => entity.Entity is Circle)
-                .GroupBy(entity => entity.Handle)
-                .Select(group => group.First())
-                .ToList();
-
-            if (boltCircles.Count < 8)
-            {
-                continue;
-            }
-
-            List<BoltHoleCircleGroup> centerGroups =
-                BuildBoltHoleCenterGroups(
-                    boltCircles,
-                    centerTolerance
-                )
-                .Where(group =>
-                    group.CircleCount == 2 ||
-                    group.CircleCount == 3)
-                .ToList();
-
-            if (centerGroups.Count < 4)
-            {
-                continue;
-            }
-
-            List<List<BoltHoleCircleGroup>> yRows = new();
-
-            foreach (BoltHoleCircleGroup group in centerGroups
-                .OrderBy(item => item.CenterY)
-                .ThenBy(item => item.CenterX))
-            {
-                List<BoltHoleCircleGroup>? matchingRow =
-                    yRows.FirstOrDefault(row =>
-                        Math.Abs(row[0].CenterY - group.CenterY)
-                            <= yTolerance
-                    );
-
-                if (matchingRow == null)
-                {
-                    matchingRow = new List<BoltHoleCircleGroup>();
-                    yRows.Add(matchingRow);
-                }
-
-                matchingRow.Add(group);
-            }
-
-            DimensionBounds panelBounds =
-                GetCurrentBounds(panel.BasePolyline.Entity);
-
-            double panelCenterX =
-                (panelBounds.MinX + panelBounds.MaxX) / 2.0;
-
-            foreach (List<BoltHoleCircleGroup> row in yRows
-                .Where(row => row.Count == 4))
-            {
-                bool isTwoCirclePattern =
-                    row.All(group => group.CircleCount == 2);
-
-                bool isThreeCirclePattern =
-                    row.All(group => group.CircleCount == 3);
-
-                if (!isTwoCirclePattern &&
-                    !isThreeCirclePattern)
-                {
-                    continue;
-                }
-
-                double widthThreshold =
-                    isThreeCirclePattern
-                        ? 140.0
-                        : 120.0;
-
-                List<BoltHoleCircleGroup> orderedByCenterDistance = row
-                    .OrderBy(group =>
-                        Math.Abs(group.CenterX - panelCenterX))
-                    .ToList();
-
-                List<BoltHoleCircleGroup> groupsToDelete =
-                    targetWidth <= widthThreshold
-                        ? orderedByCenterDistance
-                            .Skip(2)
-                            .Take(2)
-                            .ToList()
-                        : orderedByCenterDistance
-                            .Take(2)
-                            .ToList();
-
-
-                foreach (BoltHoleCircleGroup group in groupsToDelete)
-                {
-                    string groupKey = string.Join(
-                        "|",
-                        group.Circles
-                            .Select(circle => circle.Handle)
-                            .OrderBy(handle => handle,
-                                StringComparer.OrdinalIgnoreCase)
-                    );
-
-                    if (candidateGroupKeys.Add(groupKey))
-                    {
-                        deletionCandidates.Add((panel, group));
-                    }
-                }
-            }
-        }
-
-        if (deletionCandidates.Count == 0)
-        {
-            return;
-        }
-
-        int candidateCircleCount = deletionCandidates
-            .SelectMany(candidate => candidate.Group.Circles)
-            .Select(circle => circle.Handle)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Count();
-
-        string panelNumbers = string.Join(
-            ", ",
-            deletionCandidates
-                .Select(candidate => candidate.Panel.Number)
-                .Distinct()
-                .OrderBy(number => number)
-        );
-
-        DialogResult deleteResult = MessageBox.Show(
-            "일자로 배치된 볼트 구멍 중 기존 크기 규칙에 따른 " +
-            "삭제 후보가 발견되었습니다.\n\n" +
-            $"대상 패널: {panelNumbers}\n" +
-            $"삭제 후보: {deletionCandidates.Count}쌍 " +
-            $"(원 {candidateCircleCount}개)\n" +
-            $"목표 가로: {targetWidth:0.###}\n\n" +
-            "삭제하시겠습니까?\n\n" +
-            "예: 후보 볼트 구멍 삭제\n" +
-            "아니요: 삭제하지 않고 그대로 유지",
-            "볼트 구멍 삭제 확인",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning,
-            MessageBoxDefaultButton.Button2
-        );
-
-        if (deleteResult != DialogResult.Yes)
-        {
-            return;
-        }
-
-        HashSet<string> deletedCircleHandles = new(
-            StringComparer.OrdinalIgnoreCase
-        );
-
-        foreach (var candidate in deletionCandidates)
-        {
-            foreach (EntityData circleData in candidate.Group.Circles)
-            {
-                if (!deletedCircleHandles.Add(circleData.Handle))
-                {
-                    continue;
-                }
-
-                RemoveEntityFromDrawing(
-                    drawingData,
-                    circleData
-                );
-
-                // 혹시 같은 원이 다른 패널 구성원에도 들어 있으면
-                // 모든 패널 목록에서 함께 제거한다.
-                foreach (PanelGroup targetPanel in panelGroups)
-                {
-                    targetPanel.Entities.RemoveAll(entity =>
-                        string.Equals(
-                            entity.Handle,
-                            circleData.Handle,
-                            StringComparison.OrdinalIgnoreCase
-                        )
-                    );
-                }
-            }
-        }
-
-    }
-
-    private static List<BoltHoleCircleGroup> BuildBoltHoleCenterGroups(
-        IReadOnlyList<EntityData> circles,
-        double centerTolerance
-    )
-    {
-        List<BoltHoleCircleGroup> result = new();
-        HashSet<string> usedHandles = new(
-            StringComparer.OrdinalIgnoreCase
-        );
-
-        foreach (EntityData seed in circles)
-        {
-            if (usedHandles.Contains(seed.Handle))
-            {
-                continue;
-            }
-
-            List<EntityData> sameCenter = circles
-                .Where(candidate =>
-                    !usedHandles.Contains(candidate.Handle))
-                .Where(candidate =>
-                    Math.Abs(candidate.CenterX - seed.CenterX)
-                        <= centerTolerance &&
-                    Math.Abs(candidate.CenterY - seed.CenterY)
-                        <= centerTolerance)
-                .OrderByDescending(candidate => candidate.Radius)
-                .ToList();
-
-            List<EntityData> distinctRadiusCircles = new();
-
-            foreach (EntityData candidate in sameCenter)
-            {
-                bool duplicateRadius =
-                    distinctRadiusCircles.Any(existing =>
-                        Math.Abs(existing.Radius - candidate.Radius)
-                            <= 0.000001
-                    );
-
-                if (!duplicateRadius)
-                {
-                    distinctRadiusCircles.Add(candidate);
-                }
-            }
-
-            if (distinctRadiusCircles.Count < 2)
-            {
-                continue;
-            }
-
-            foreach (EntityData item in sameCenter)
-            {
-                usedHandles.Add(item.Handle);
-            }
-
-            result.Add(new BoltHoleCircleGroup
-            {
-                Circles = distinctRadiusCircles
-            });
-        }
-
-        return result;
-    }
-
-    private static void RemoveEntityFromDrawing(
-        DrawingData drawingData,
-        EntityData entityData
-    )
-    {
-        Entity entity = entityData.Entity;
-
-        if (drawingData.Document.Entities.Contains(entity))
-        {
-            drawingData.Document.Entities.Remove(entity);
-        }
-        else
-        {
-            foreach (var blockRecord in drawingData.Document.BlockRecords)
-            {
-                if (!blockRecord.Entities.Contains(entity))
-                {
-                    continue;
-                }
-
-                blockRecord.Entities.Remove(entity);
-                break;
-            }
-        }
-
-        drawingData.Entities.RemoveAll(item =>
-            string.Equals(
-                item.Handle,
-                entityData.Handle,
-                StringComparison.OrdinalIgnoreCase
-            )
-        );
-    }
 
 
     /// <summary>
@@ -3299,10 +2639,13 @@ internal static class Program_V2
 
         }
 
+        // 16꼭짓점 패널과 모든 모서리 구멍이 같은 최대 반지름을 사용한다.
+        double? cornerHoleRadius = NormalizeCornerHoleRadii(panelGroups);
+
         // 원이 없고 바깥 사각형 안에 닫힌 4·8꼭짓점 도형이 있으면,
         // 두 도형의 가로/세로 크기 차이를 재생성 여유값으로 사용한다.
         // 재생성 크기 = 목표값 - 두 도형 크기 차이 - 4.5 - 4.5 - 0.5
-        // 해당 패널이 없으면 재생성 크기 = 목표값 - 21
+        // 기준 패널이 없으면 양쪽 기본 간격, 연결 여유, 가공 여유를 차례로 차감한다.
         (double vertex16TargetWidth, double vertex16TargetHeight) =
             GetVertex16TargetSize(
                 panelGroups,
@@ -3315,7 +2658,8 @@ internal static class Program_V2
             drawingData,
             panelGroups,
             vertex16TargetWidth,
-            vertex16TargetHeight
+            vertex16TargetHeight,
+            cornerHoleRadius
         );
     }
 
@@ -3331,7 +2675,7 @@ internal static class Program_V2
         double? targetDimensionValue
     )
     {
-        const double minimumGeometrySize = 0.001;
+        const double minimumGeometrySize = Rules.MinimumThicknessGeometrySize;
 
         double additiveTarget = currentGeometrySize + requestedDelta;
 
@@ -3413,7 +2757,7 @@ internal static class Program_V2
 
                     return dx * dx + dy * dy <=
                            chiguCircle.Radius * chiguCircle.Radius +
-                           0.001;
+                           Rules.ContainmentTolerance;
                 })
                 .OrderBy(entity =>
                 {
@@ -3463,11 +2807,11 @@ internal static class Program_V2
 
         double targetDiameter =
             targetValue -
-            18.0 -
-            18.0 -
-            0.5 -
-            10.0 -
-            10.0;
+            Rules.BoltCenteredCircleSideInset -
+            Rules.BoltCenteredCircleSideInset -
+            Rules.BoltCenteredCircleDiameterAllowance -
+            Rules.BoltCenteredCircleBorderInset -
+            Rules.BoltCenteredCircleBorderInset;
 
         if (bindings.Count > 0 && targetDiameter <= 0.0)
         {
@@ -3550,22 +2894,6 @@ internal static class Program_V2
         HashSet<string> resizableHoleHandles =
             FindResizableCornerHoleHandles(panel);
 
-        int duplicateSkippedCount = 0;
-        int fixedBoltHoleCount = 0;
-        int dimensionCount = 0;
-        int cornerHoleCount = 0;
-        int redBlockCount = 0;
-        int innerRectangleCount = 0;
-        int movedEntityCount = 0;
-
-
-        DimensionBounds newBounds = new(
-            oldBounds.MinX - widthDelta / 2.0,
-            oldBounds.MinY - heightDelta / 2.0,
-            oldBounds.MaxX + widthDelta / 2.0,
-            oldBounds.MaxY + heightDelta / 2.0
-        );
-
         DimensionBounds newDimensionBounds = new(
             oldBounds.MinX - dimensionWidthDelta / 2.0,
             oldBounds.MinY - dimensionHeightDelta / 2.0,
@@ -3590,7 +2918,6 @@ internal static class Program_V2
 
             if (!processedHandles.Add(entity.Handle))
             {
-                duplicateSkippedCount++;
                 continue;
             }
 
@@ -3599,13 +2926,11 @@ internal static class Program_V2
                     "볼트 구멍",
                     StringComparison.OrdinalIgnoreCase))
             {
-                fixedBoltHoleCount++;
                 continue;
             }
 
             if (entity.Entity is DimensionAligned dimension)
             {
-                dimensionCount++;
                 ResizeDimensionByBounds(
                     dimension,
                     oldBounds,
@@ -3618,7 +2943,6 @@ internal static class Program_V2
             if (resizableHoleHandles.Contains(entity.Handle) &&
                 entity.Entity is Circle holeCircle)
             {
-                cornerHoleCount++;
                 ResizeAndMoveCornerHole(
                     entity,
                     holeCircle,
@@ -3635,7 +2959,6 @@ internal static class Program_V2
             // 세로형: 빨간 박스의 가로 크기를 두께 변화량만큼 변경하고 Y축으로 이동한다.
             if (IsThicknessPanelRedBlock(panel, entity))
             {
-                redBlockCount++;
 
                 if (panel.ThicknessDirection == ThicknessPanelDirection.Horizontal)
                 {
@@ -3683,7 +3006,6 @@ internal static class Program_V2
 
             if (IsInnerWhitePolylineUpTo8Vertices(panel, entity))
             {
-                innerRectangleCount++;
                 ResizePolylineFromCenter(
                     entity,
                     widthDelta,
@@ -3710,7 +3032,6 @@ internal static class Program_V2
                 moveX,
                 moveY
             );
-            movedEntityCount++;
         }
 
     }
@@ -3770,7 +3091,7 @@ internal static class Program_V2
                 .Where(entity => IsCompletelyInside(
                     entity,
                     panel.BasePolyline,
-                    0.001
+                    Rules.ContainmentTolerance
                 ))
                 .GroupBy(entity => entity.Handle)
                 .Select(group => group.First())
@@ -3811,10 +3132,16 @@ internal static class Program_V2
                 Math.Abs(firstHeight - secondHeight);
 
             double calculatedWidth =
-                targetWidth - widthDifference - 4.5-4.5-0.5;
+                targetWidth - widthDifference -
+                Rules.Vertex16ConnectionOffset -
+                Rules.Vertex16ConnectionOffset -
+                Rules.Vertex16SizeAllowance;
 
             double calculatedHeight =
-                targetHeight - heightDifference - 4.5-4.5-0.5;
+                targetHeight - heightDifference -
+                Rules.Vertex16ConnectionOffset -
+                Rules.Vertex16ConnectionOffset -
+                Rules.Vertex16SizeAllowance;
 
 
             if (calculatedWidth <= 0.0 ||
@@ -3835,8 +3162,18 @@ internal static class Program_V2
             );
         }
 
-        double fallbackWidth = targetWidth - 18-18-4.5-4.5-0.5;
-        double fallbackHeight = targetHeight - 18-18-4.5-4.5-0.5;
+        double fallbackWidth = targetWidth -
+            Rules.Vertex16FallbackSideInset -
+            Rules.Vertex16FallbackSideInset -
+            Rules.Vertex16ConnectionOffset -
+            Rules.Vertex16ConnectionOffset -
+            Rules.Vertex16SizeAllowance;
+        double fallbackHeight = targetHeight -
+            Rules.Vertex16FallbackSideInset -
+            Rules.Vertex16FallbackSideInset -
+            Rules.Vertex16ConnectionOffset -
+            Rules.Vertex16ConnectionOffset -
+            Rules.Vertex16SizeAllowance;
 
 
         if (fallbackWidth <= 0.0 ||
@@ -3901,7 +3238,8 @@ internal static class Program_V2
         DrawingData drawingData,
         IReadOnlyList<PanelGroup> panelGroups,
         double targetWidth,
-        double targetHeight
+        double targetHeight,
+        double? cornerHoleRadius
     )
     {
         List<PanelGroup> normalPanels = panelGroups
@@ -3944,23 +3282,8 @@ internal static class Program_V2
         }
 
 
-        // 어느 패널이든 치구 레이어 모서리 구멍이 있으면 반지름 기준으로 사용할 수 있다.
-        // 발견된 모서리 구멍 중 가장 큰 현재 반지름을 사용한다.
-        Circle? radiusSource = normalPanels
-            .SelectMany(panel =>
-            {
-                HashSet<string> handles =
-                    FindResizableCornerHoleHandles(panel);
-
-                return panel.Entities
-                    .Where(entity => handles.Contains(entity.Handle))
-                    .Select(entity => entity.Entity)
-                    .OfType<Circle>();
-            })
-            .OrderByDescending(circle => circle.Radius)
-            .FirstOrDefault();
-
-        if (radiusSource == null)
+        // 통일에 사용한 확정값을 직접 받아 재검색으로 반지름 기준이 달라지는 것을 막는다.
+        if (!cornerHoleRadius.HasValue)
         {
             return;
         }
@@ -3969,17 +3292,74 @@ internal static class Program_V2
         foreach ((PanelGroup specialPanel, EntityData specialPolyline) in
                  specialPolylines)
         {
-            string oldHandle = specialPolyline.Handle;
             RebuildVertex16PanelLikeOldFourthPanel(
                 drawingData,
                 specialPanel,
                 specialPolyline,
                 targetWidth,
                 targetHeight,
-                radiusSource.Radius
+                cornerHoleRadius.Value
             );
 
         }
+    }
+
+    /// <summary>
+    /// 크기 변경 후 인식된 모서리 구멍 중 최대 R로 통일한다.
+    /// 고급 설정은 해당 변환 묶음 안에서만 통일하므로 다른 묶음에 영향을 주지 않는다.
+    /// 구멍 반지름이 증가한 만큼 중심을 안쪽으로 보정해 벽 쪽 간격을 유지한다.
+    /// </summary>
+    private static double? NormalizeCornerHoleRadii(
+        IReadOnlyList<PanelGroup> panelGroups
+    )
+    {
+        List<(PanelGroup Panel, EntityData Data, Circle Circle)> holes = new();
+        HashSet<string> handlesSeen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (PanelGroup panel in panelGroups.Where(panel => !panel.IsThicknessPanel))
+        {
+            HashSet<string> cornerHandles = FindResizableCornerHoleHandles(panel);
+            foreach (EntityData entity in panel.Entities)
+            {
+                if (entity.Entity is Circle circle &&
+                    cornerHandles.Contains(entity.Handle) &&
+                    handlesSeen.Add(entity.Handle))
+                {
+                    holes.Add((panel, entity, circle));
+                }
+            }
+        }
+
+        if (holes.Count == 0)
+        {
+            return null;
+        }
+
+        double radius = holes.Max(hole => hole.Circle.Radius);
+        foreach (var hole in holes)
+        {
+            double difference = radius - hole.Circle.Radius;
+            // 기존 크기 변경 처리와 동일하게 초기 중심좌표로 좌우·상하를 판정한다.
+            double moveX = hole.Data.CenterX < hole.Panel.BasePolyline.CenterBoxX
+                ? difference
+                : hole.Data.CenterX > hole.Panel.BasePolyline.CenterBoxX ? -difference : 0.0;
+            double moveY = hole.Data.CenterY < hole.Panel.BasePolyline.CenterBoxY
+                ? difference
+                : hole.Data.CenterY > hole.Panel.BasePolyline.CenterBoxY ? -difference : 0.0;
+            hole.Circle.Center = new XYZ(
+                hole.Circle.Center.X + moveX,
+                hole.Circle.Center.Y + moveY,
+                hole.Circle.Center.Z
+            );
+            hole.Circle.Radius = radius;
+            hole.Data.CenterX = hole.Circle.Center.X;
+            hole.Data.CenterY = hole.Circle.Center.Y;
+            hole.Data.CenterZ = hole.Circle.Center.Z;
+            hole.Data.Radius = radius;
+            hole.Data.Diameter = radius * 2.0;
+            ReadBoundingBox(hole.Data, hole.Circle);
+        }
+
+        return radius;
     }
 
     private static void RebuildVertex16PanelLikeOldFourthPanel(
@@ -3999,7 +3379,7 @@ internal static class Program_V2
             return;
         }
 
-        double smallRadius = holeRadius - 4.5;
+        double smallRadius = holeRadius - Rules.Vertex16ConnectionOffset;
         double cornerLength =
             holeRadius + smallRadius * 2.0;
 
@@ -4057,7 +3437,7 @@ internal static class Program_V2
         double maxY = centerY + targetHeight / 2.0;
 
         const double quarterArcBulge =
-            0.4142135623730950488;
+            Rules.QuarterArcBulge;
 
         LwPolyline replacement = new()
         {
@@ -4169,12 +3549,12 @@ internal static class Program_V2
 
                 return dx * dx + dy * dy;
             })
-            .Take(4)
+            .Take(Rules.MaximumCornerHoleCount)
             .ToList();
 
         // 모서리 구멍은 최소 두 개 이상 발견됐을 때만 크기를 변경한다.
         // 중앙에 원 하나만 있는 도면을 잘못 수정하는 것을 방지한다.
-        if (candidates.Count < 2)
+        if (candidates.Count < Rules.MinimumCornerHoleCount)
         {
             return new HashSet<string>();
         }
@@ -4186,7 +3566,7 @@ internal static class Program_V2
 
     /// <summary>
     /// 전 버전의 ResizeAndMoveCornerCircles와 같은 방식으로 처리한다.
-    /// 패널 크기 변화율의 평균으로 새 반지름을 구한 뒤 5단위로 반올림하고,
+    /// 패널 크기 변화율의 평균으로 새 반지름을 구한 뒤 반지름 2.5 단위로 반올림하고,
     /// 반지름 변화분만큼 중심을 안쪽으로 보정해 외곽 쪽 간격이 유지되게 한다.
     /// </summary>
     private static bool ResizeAndMoveCornerHole(
@@ -4221,7 +3601,7 @@ internal static class Program_V2
         double averageScale = (widthScale + heightScale) / 2.0;
 
         double oldRadius = circle.Radius;
-        const double radiusStep = 2.5;
+        const double radiusStep = Rules.CornerHoleRadiusStep;
 
         // 수정된 모서리 구멍 반지름은 2.5 배수로 반올림한다.
         double newRadius = radiusStep * Math.Round(
@@ -4230,7 +3610,7 @@ internal static class Program_V2
         );
 
         // 너무 작아져 0이 되는 경우를 막는다.
-        newRadius = Math.Max(5.0, newRadius);
+        newRadius = Math.Max(Rules.MinimumCornerHoleRadius, newRadius);
 
         double newDiameter = newRadius * 2.0;
 
@@ -4250,7 +3630,7 @@ internal static class Program_V2
                 MidpointRounding.AwayFromZero
             );
 
-            newRadius = Math.Max(5.0, newRadius);
+            newRadius = Math.Max(Rules.MinimumCornerHoleRadius, newRadius);
         }
 
         double radiusDifference = newRadius - oldRadius;
@@ -4268,9 +3648,6 @@ internal static class Program_V2
 
         bool isBottom =
             circleData.CenterY < originalPanel.CenterBoxY;
-
-        string horizontalSide = isLeft ? "왼쪽" : isRight ? "오른쪽" : "중앙X";
-        string verticalSide = isTop ? "위쪽" : isBottom ? "아래쪽" : "중앙Y";
 
         // 패널 자체의 크기 변화에 따른 이동.
         if (isLeft)
@@ -4319,7 +3696,7 @@ internal static class Program_V2
         );
 
 
-        return Math.Abs(newRadius - oldRadius) > 0.000001;
+        return Math.Abs(newRadius - oldRadius) > Rules.GeometryEpsilon;
     }
 
     /// <summary>
@@ -4388,7 +3765,7 @@ internal static class Program_V2
             return false;
         }
 
-        const double tolerance = 0.001;
+        const double tolerance = Rules.ContainmentTolerance;
 
         // 가로형은 좌우 끝 박스, 세로형은 상하 끝 박스를 대상으로 한다.
         if (panel.ThicknessDirection == ThicknessPanelDirection.Horizontal)
@@ -4441,7 +3818,7 @@ internal static class Program_V2
         return IsCompletelyInside(
             entity,
             panel.BasePolyline,
-            0.001
+            Rules.ContainmentTolerance
         );
     }
 
@@ -4453,7 +3830,7 @@ internal static class Program_V2
     {
         double halfWidthDelta = widthDelta / 2.0;
         double halfHeightDelta = heightDelta / 2.0;
-        const double tolerance = 0.000001;
+        const double tolerance = Rules.GeometryEpsilon;
 
         switch (data.Entity)
         {
@@ -4543,7 +3920,7 @@ internal static class Program_V2
         double heightDelta
     )
     {
-        const double tolerance = 0.000001;
+        const double tolerance = Rules.GeometryEpsilon;
 
         double centerX = (
             polyline.Vertices.Min(vertex => vertex.Location.X) +
@@ -4632,7 +4009,7 @@ internal static class Program_V2
         double delta
     )
     {
-        const double tolerance = 0.000001;
+        const double tolerance = Rules.GeometryEpsilon;
 
         if (value < center - tolerance)
         {
@@ -4745,7 +4122,7 @@ internal static class Program_V2
         double newMax
     )
     {
-        const double tolerance = 0.000001;
+        const double tolerance = Rules.GeometryEpsilon;
 
         if (Math.Abs(value - oldMin) <= tolerance)
         {
@@ -4806,7 +4183,7 @@ internal static class Program_V2
     private static void ShowBoltHoleClearanceWarnings(
         IReadOnlyList<PanelGroup> panelGroups,
         double maximumClearance,
-        double centerTolerance = 0.001
+        double centerTolerance = Rules.ContainmentTolerance
     )
     {
         List<HoleClearanceWarning> warnings = new();
@@ -4880,7 +4257,7 @@ internal static class Program_V2
             .ThenBy(item => item.PanelNumber)
             .ToList();
 
-        const int maxDisplay = 30;
+        const int maxDisplay = Rules.MaximumDisplayedClearanceWarnings;
         List<string> lines = new()
         {
             $"볼트 구멍과 일반 구멍 사이 간격이 {maximumClearance:0.###} 이하인 위치가 {ordered.Count}개 발견되었습니다.",
@@ -5241,7 +4618,7 @@ internal static class Program_V2
                     IsCompletelyInside(
                         entity,
                         panel.BasePolyline,
-                        0.001
+                        Rules.ContainmentTolerance
                     )
                 )
             )
@@ -5251,7 +4628,7 @@ internal static class Program_V2
             .Where(panel => IsVertex16PanelBase(panel.BasePolyline))
             .ToList();
 
-        const double tolerance = 0.001;
+        const double tolerance = Rules.ContainmentTolerance;
 
         foreach (PanelGroup vertex16Panel in vertex16Panels)
         {
@@ -5758,1417 +5135,6 @@ internal static class Program_V2
         builder.Save(plan, outputPath);
     }
 
-    /// <summary>
-    /// ACadSharp가 생성한 치수 그래픽 블록을 AutoCAD가 저장하는 형식과
-    /// 동일하게 정리한다. 치수 본체와 화면에 보이는 문자/선은 유지한다.
-    /// </summary>
-    private static void NormalizeGeneratedDimensions(
-        CadDocument document
-    )
-    {
-        List<Dimension> dimensions = document.Entities
-            .OfType<Dimension>()
-            .ToList();
-
-        // 이름 충돌 없이 *D0, *D1 ... 순서로 바꾸기 위해 먼저 임시
-        // 이름을 부여한다. ACadSharp 기본 이름 *D{Handle}은 AutoCAD가
-        // 파일을 열 때 다시 고치는 비표준 이름이다.
-        for (int index = 0; index < dimensions.Count; index++)
-        {
-            BlockRecord? block = dimensions[index].Block;
-            if (block != null)
-            {
-                block.Name = $"*D_TMP_{block.Handle:X}_{index}";
-            }
-        }
-
-        for (int index = 0; index < dimensions.Count; index++)
-        {
-            Dimension dimension = dimensions[index];
-            BlockRecord? block = dimension.Block;
-
-            if (block == null)
-            {
-                throw new InvalidDataException(
-                    $"치수 그래픽 블록이 없습니다. Handle={dimension.Handle:X}"
-                );
-            }
-
-            block.Name = $"*D{index}";
-            block.IsAnonymous = true;
-            block.BlockEntity.IsInvisible = false;
-            block.BlockEnd.IsInvisible = false;
-
-            foreach (Entity entity in block.Entities)
-            {
-                entity.IsInvisible = false;
-
-                // ACadSharp가 치수 문자에 기본값 None(0)을 기록하지만,
-                // AutoCAD의 유효한 기본값은 AtLeast(1)이다.
-                if (entity is MText dimensionText)
-                {
-                    dimensionText.LineSpacingStyle =
-                        LineSpacingStyleType.AtLeast;
-                }
-            }
-
-            // AutoCAD가 AUDIT/저장 시 복구하던 DIMSTYLE → DIMENSION
-            // 영구 참조를 미리 등록한다.
-            if (dimension.Style != null &&
-                !dimension.Style.Reactors.Any(item =>
-                    ReferenceEquals(item, dimension)
-                ))
-            {
-                dimension.Style.AddReactor(dimension);
-            }
-        }
-
-        // AutoCAD가 첫 저장 때 자동으로 추가하던 표준 변수다.
-        document.DictionaryVariables?.AddOrUpdateVariable(
-            "DIMASSOC",
-            "1"
-        );
-    }
-
-    private static void NormalizeEntityVisibility(
-        CadDocument document
-    )
-    {
-        HashSet<Entity> normalizedEntities = new();
-
-        foreach (BlockRecord block in document.BlockRecords)
-        {
-            foreach (Entity entity in block.Entities)
-            {
-                if (normalizedEntities.Add(entity))
-                {
-                    entity.IsInvisible = false;
-                }
-            }
-        }
-
-        // 라이브러리 버전에 따라 Model Space 열거가 BlockRecords와
-        // 완전히 같지 않을 수 있으므로 문서 엔티티도 한 번 더 확인한다.
-        foreach (Entity entity in document.Entities)
-        {
-            if (normalizedEntities.Add(entity))
-            {
-                entity.IsInvisible = false;
-            }
-        }
-    }
-
-    /// <summary>
-    /// 생성된 DWG와 같은 폴더에 원본/수정 후 구성요소 보고서를 저장한다.
-    /// 원본 보고서는 도면 수정 전에 만든 문자열을 사용하므로 실제 입력
-    /// 파일 상태와 새 CadDocument 상태를 서로 비교할 수 있다.
-    /// </summary>
-    private static void SaveDocumentComponentReports(
-        string outputDwgPath,
-        string originalDocumentComponentReport,
-        CadDocument cleanDocument
-    )
-    {
-        string outputDirectory =
-            Path.GetDirectoryName(outputDwgPath)
-            ?? throw new Exception(
-                "출력 DWG 파일의 폴더를 찾지 못했습니다."
-            );
-
-        string outputFileName =
-            Path.GetFileNameWithoutExtension(outputDwgPath);
-
-        string originalReportPath = Path.Combine(
-            outputDirectory,
-            $"{outputFileName}_원본_구성요소.txt"
-        );
-
-        string modifiedReportPath = Path.Combine(
-            outputDirectory,
-            $"{outputFileName}_수정후_구성요소.txt"
-        );
-
-        File.WriteAllText(
-            originalReportPath,
-            originalDocumentComponentReport,
-            new UTF8Encoding(true)
-        );
-
-        File.WriteAllText(
-            modifiedReportPath,
-            BuildDocumentComponentReport(
-                cleanDocument,
-                "수정 후 새 도면"
-            ),
-            new UTF8Encoding(true)
-        );
-    }
-
-    /// <summary>
-    /// 프록시 경고 원인을 비교할 수 있도록 문서의 DXF 클래스, 테이블,
-    /// Layout, BlockRecord 및 각 공간의 엔티티를 한 보고서로 만든다.
-    /// </summary>
-    private static string BuildDocumentComponentReport(
-        CadDocument document,
-        string reportTitle
-    )
-    {
-        StringBuilder builder = new();
-
-        builder.AppendLine($"===== {reportTitle} 구성요소 =====");
-        builder.AppendLine($"작성 시각: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-        builder.AppendLine($"DWG 버전: {document.Header.Version}");
-        builder.AppendLine($"코드 페이지: {document.Header.CodePage}");
-        builder.AppendLine($"Handle Seed: {document.Header.HandleSeed:X}");
-        builder.AppendLine();
-
-        WriteDxfClassReport(builder, document);
-        WriteTableReport(builder, document);
-        WriteLayoutReport(builder, document);
-        WriteBlockAndEntityReport(builder, document);
-
-        return builder.ToString();
-    }
-
-    private static void WriteDxfClassReport(
-        StringBuilder builder,
-        CadDocument document
-    )
-    {
-        builder.AppendLine("[DXF CLASS / 프록시 확인]");
-        builder.AppendLine($"CLASS 수: {document.Classes.Count}");
-
-        int index = 0;
-        foreach (ACadSharp.Classes.DxfClass dxfClass in
-            document.Classes.OrderBy(item => item.ClassNumber))
-        {
-            builder.AppendLine(
-                $"  [{index++}] Number={dxfClass.ClassNumber}, " +
-                $"DXF={dxfClass.DxfName}, " +
-                $"C++={dxfClass.CppClassName}, " +
-                $"Application={dxfClass.ApplicationName}, " +
-                $"Instances={dxfClass.InstanceCount}, " +
-                $"Entity={dxfClass.IsAnEntity}, " +
-                $"WasProxy={dxfClass.WasZombie}, " +
-                $"ProxyFlags={dxfClass.ProxyFlags}, " +
-                $"Version={dxfClass.DwgVersion}"
-            );
-        }
-
-        builder.AppendLine();
-    }
-
-    private static void WriteTableReport(
-        StringBuilder builder,
-        CadDocument document
-    )
-    {
-        builder.AppendLine("[TABLE 요약]");
-        builder.AppendLine($"레이어: {document.Layers.Count}");
-        foreach (Layer layer in document.Layers.OrderBy(item => item.Name))
-        {
-            builder.AppendLine(
-                $"  Layer: Name={layer.Name}, " +
-                $"Handle={layer.Handle:X}, " +
-                $"Color={layer.Color.Index}, " +
-                $"LineType={layer.LineType?.Name ?? "(없음)"}"
-            );
-        }
-
-        builder.AppendLine($"선종류: {document.LineTypes.Count}");
-        foreach (LineType lineType in
-            document.LineTypes.OrderBy(item => item.Name))
-        {
-            builder.AppendLine(
-                $"  LineType: Name={lineType.Name}, " +
-                $"Handle={lineType.Handle:X}"
-            );
-        }
-
-        builder.AppendLine($"문자 스타일: {document.TextStyles.Count}");
-        foreach (TextStyle textStyle in
-            document.TextStyles.OrderBy(item => item.Name))
-        {
-            builder.AppendLine(
-                $"  TextStyle: Name={textStyle.Name}, " +
-                $"Handle={textStyle.Handle:X}, " +
-                $"Height={textStyle.Height:0.######}, " +
-                $"LastHeight={textStyle.LastHeight:0.######}, " +
-                $"Width={textStyle.Width:0.######}, " +
-                $"Font={textStyle.Filename}, " +
-                $"BigFont={textStyle.BigFontFilename}"
-            );
-        }
-
-        builder.AppendLine($"치수 스타일: {document.DimensionStyles.Count}");
-        foreach (DimensionStyle dimensionStyle in
-            document.DimensionStyles.OrderBy(item => item.Name))
-        {
-            builder.AppendLine(
-                $"  DimStyle: Name={dimensionStyle.Name}, " +
-                $"Handle={dimensionStyle.Handle:X}, " +
-                $"TextStyle={dimensionStyle.Style?.Name ?? "(없음)"}, " +
-                $"TextHeight={dimensionStyle.TextHeight:0.######}, " +
-                $"ArrowSize={dimensionStyle.ArrowSize:0.######}, " +
-                $"ScaleFactor={dimensionStyle.ScaleFactor:0.######}, " +
-                $"LineType={dimensionStyle.LineType?.Name ?? "(없음)"}, " +
-                $"ArrowBlock={dimensionStyle.ArrowBlock?.Name ?? "(없음)"}"
-            );
-        }
-
-        builder.AppendLine($"블록 레코드: {document.BlockRecords.Count}");
-        builder.AppendLine($"등록 앱: {document.AppIds.Count}");
-        builder.AppendLine($"UCS: {document.UCSs.Count}");
-        builder.AppendLine($"View: {document.Views.Count}");
-        builder.AppendLine($"VPort: {document.VPorts.Count}");
-        builder.AppendLine();
-    }
-
-    private static void WriteLayoutReport(
-        StringBuilder builder,
-        CadDocument document
-    )
-    {
-        builder.AppendLine("[LAYOUT]");
-
-        List<Layout> layouts = document.Layouts?.ToList()
-            ?? new List<Layout>();
-
-        builder.AppendLine($"Layout 수: {layouts.Count}");
-        foreach (Layout layout in layouts.OrderBy(item => item.TabOrder))
-        {
-            builder.AppendLine(
-                $"  Name={layout.Name}, " +
-                $"Handle={layout.Handle:X}, " +
-                $"TabOrder={layout.TabOrder}, " +
-                $"PaperSpace={layout.IsPaperSpace}, " +
-                $"Block={layout.AssociatedBlock?.Name ?? "(없음)"}, " +
-                $"EntityCount={layout.AssociatedBlock?.Entities.Count ?? 0}"
-            );
-        }
-
-        builder.AppendLine();
-    }
-
-    private static void WriteBlockAndEntityReport(
-        StringBuilder builder,
-        CadDocument document
-    )
-    {
-        builder.AppendLine("[BLOCK / ENTITY]");
-
-        foreach (BlockRecord block in
-            document.BlockRecords.OrderBy(item => item.Name))
-        {
-            builder.AppendLine(
-                $"Block: Name={block.Name}, " +
-                $"Handle={block.Handle:X}, " +
-                $"EntityCount={block.Entities.Count}"
-            );
-
-            foreach (IGrouping<string, Entity> group in
-                block.Entities
-                    .GroupBy(entity => entity.ObjectName)
-                    .OrderBy(group => group.Key))
-            {
-                builder.AppendLine(
-                    $"  종류 합계: {group.Key} = {group.Count()}"
-                );
-            }
-
-            int entityIndex = 0;
-            foreach (Entity entity in block.Entities)
-            {
-                builder.Append(
-                    $"  [{entityIndex++}] " +
-                    $"DXF={entity.ObjectName}, " +
-                    $"CLR={entity.GetType().FullName}, " +
-                    $"Handle={entity.Handle:X}, " +
-                    $"Layer={entity.Layer?.Name ?? "(없음)"}, " +
-                    $"Color={entity.Color.Index}"
-                );
-
-                switch (entity)
-                {
-                    case TextEntity text:
-                        builder.Append(
-                            $", TextStyle={text.Style?.Name ?? "(없음)"}, " +
-                            $"Height={text.Height:0.######}"
-                        );
-                        break;
-
-                    case MText mText:
-                        builder.Append(
-                            $", TextStyle={mText.Style?.Name ?? "(없음)"}, " +
-                            $"Height={mText.Height:0.######}"
-                        );
-                        break;
-
-                    case Dimension dimension:
-                        builder.Append(
-                            $", DimStyle={dimension.Style?.Name ?? "(없음)"}, " +
-                            $"Measurement={dimension.Measurement:0.######}, " +
-                            $"DimBlock={dimension.Block?.Name ?? "(없음)"}"
-                        );
-                        break;
-
-                    case Insert insert:
-                        builder.Append(
-                            $", InsertBlock={insert.Block?.Name ?? "(없음)"}"
-                        );
-                        break;
-                }
-
-                builder.AppendLine();
-            }
-
-            builder.AppendLine();
-        }
-    }
-
-    /// <summary>
-    /// 원본과 같은 DWG 버전으로 새 문서를 만들고 수정된 Model Space
-    /// 객체를 복제한다. 문자와 치수를 유지하면서 원본의 시스템 사전,
-    /// Handle 및 Owner 연결이 새 출력 파일로 따라오지 않게 한다.
-    /// </summary>
-    private static CadDocument CreateCleanOutputDocument(
-        CadDocument sourceDocument
-    )
-    {
-        // 원본 문서 자체를 다시 저장하면 원본의 ACDBPLACEHOLDER와
-        // *Active VPort 같은 시스템 객체 및 기존 Handle이 함께 따라온다.
-        // 원본과 같은 DWG 버전의 새 문서를 먼저 만들고, 실제 출력에
-        // 필요한 스타일과 엔티티만 옮겨 시스템 객체를 정상 상태로 만든다.
-        CadDocument cleanDocument = new(
-            sourceDocument.Header.Version
-        );
-
-        // CNC에서 CTABLESTYLE/프록시 경고를 만드는 최신 기본 사전과
-        // 그 시스템 변수 참조를 함께 제거한다.
-        RemoveModernDefaultObjects(cleanDocument);
-
-        // 새 문서 생성 시 Paper Space에 자동으로 들어가는 Viewport
-        // 엔티티는 CNC 출력에 필요하지 않으므로 제외한다. VPORT 테이블의
-        // *Active 레코드는 유지하며 아래에서 도면 범위와 일치시킨다.
-        RemoveGeneratedViewports(cleanDocument);
-
-        // AC1015 계열에서 한글 문자와 Layout 이름이 손상되지 않도록
-        // 원본 코드 페이지를 그대로 유지한다.
-        cleanDocument.Header.CodePage =
-            sourceDocument.Header.CodePage;
-        cleanDocument.Header.ShowModelSpace = true;
-
-        // TEXT와 DIMENSION을 추가하기 전에 원본 스타일을 새 문서에
-        // 구성해야 글꼴, 문자 높이, 화살표 크기 등이 유지된다.
-        CopySourceDrawingStyles(
-            sourceDocument,
-            cleanDocument
-        );
-
-        List<string> skippedEntityTypes = new();
-
-        foreach (Entity sourceEntity in sourceDocument.Entities)
-        {
-            // Paper Space Viewport 엔티티는 새 문서의 Layout 구조와
-            // 소유자 참조가 다르므로 원본 객체를 복제하지 않는다.
-            if (sourceEntity is Viewport)
-            {
-                continue;
-            }
-
-            if (!IsSupportedCleanOutputEntity(sourceEntity))
-            {
-                skippedEntityTypes.Add(sourceEntity.ObjectName);
-                continue;
-            }
-
-            Entity clonedEntity =
-                (Entity)sourceEntity.Clone();
-
-            // 원본 문서의 확장 사전 및 Handle/Owner 참조가 새 파일로
-            // 따라오지 않게 제거한 뒤 새 문서에 등록한다.
-            RemoveExtendedDictionaryFromClone(clonedEntity);
-            cleanDocument.Entities.Add(clonedEntity);
-
-            // 치수 본체와 익명 *D 그래픽 블록을 새 문서 안에서 함께
-            // 생성한다. 따라서 치수와 텍스트를 삭제하지 않고 유지한다.
-            if (clonedEntity is Dimension dimension)
-            {
-                dimension.UpdateBlock();
-            }
-        }
-
-        if (skippedEntityTypes.Count > 0)
-        {
-            string skippedTypes = string.Join(
-                ", ",
-                skippedEntityTypes
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .OrderBy(name => name)
-            );
-
-            throw new NotSupportedException(
-                "새 DWG 재구성에서 아직 지원하지 않는 객체가 있습니다: " +
-                skippedTypes +
-                "\n객체가 누락된 도면을 저장하지 않도록 작업을 중단했습니다."
-            );
-        }
-
-        if (cleanDocument.Entities.Count == 0 &&
-            sourceDocument.Entities.Count > 0)
-        {
-            throw new Exception(
-                "새 DWG로 옮길 수 있는 지원 객체가 없습니다."
-            );
-        }
-
-        // 새 문서는 기본 화면 중심과 도면 범위가 (0, 0)에 머문다.
-        // 실제 출력 객체 범위로 갱신하지 않으면 정상 객체가 저장되어도
-        // 파일을 처음 열었을 때 빈 화면처럼 보일 수 있다.
-        UpdateCleanDocumentDisplayBounds(cleanDocument);
-
-        // 새 문서에 실제로 들어간 객체를 기준으로 CLASS 테이블을 다시
-        // 구성해 원본의 ObjectDBX/Proxy 클래스 정보가 남지 않게 한다.
-        cleanDocument.UpdateDxfClasses(true);
-
-        return cleanDocument;
-    }
-
-    /// <summary>
-    /// 원본 객체의 최종 좌표와 형상값만 사용하여 새 기본 도형을 만든다.
-    /// POLYLINE2D는 LWPOLYLINE으로 변환하지 않고 원래 형식을 유지한다.
-    /// </summary>
-    private static Entity? CreateCleanGeometryEntity(
-        Entity sourceEntity,
-        CadDocument targetDocument
-    )
-    {
-        Entity? newEntity;
-
-        switch (sourceEntity)
-        {
-            case Line sourceLine:
-                newEntity = new Line(
-                    new XYZ(
-                        sourceLine.StartPoint.X,
-                        sourceLine.StartPoint.Y,
-                        sourceLine.StartPoint.Z
-                    ),
-                    new XYZ(
-                        sourceLine.EndPoint.X,
-                        sourceLine.EndPoint.Y,
-                        sourceLine.EndPoint.Z
-                    )
-                )
-                {
-                    Normal = sourceLine.Normal,
-                    Thickness = sourceLine.Thickness
-                };
-                break;
-
-            case Arc sourceArc:
-                newEntity = new Arc(
-                    new XYZ(
-                        sourceArc.Center.X,
-                        sourceArc.Center.Y,
-                        sourceArc.Center.Z
-                    ),
-                    sourceArc.Radius,
-                    sourceArc.StartAngle,
-                    sourceArc.EndAngle
-                )
-                {
-                    Normal = sourceArc.Normal,
-                    Thickness = sourceArc.Thickness
-                };
-                break;
-
-            case Circle sourceCircle:
-                newEntity = new Circle(
-                    new XYZ(
-                        sourceCircle.Center.X,
-                        sourceCircle.Center.Y,
-                        sourceCircle.Center.Z
-                    ),
-                    sourceCircle.Radius
-                )
-                {
-                    Normal = sourceCircle.Normal,
-                    Thickness = sourceCircle.Thickness
-                };
-                break;
-
-            case LwPolyline sourcePolyline:
-            {
-                LwPolyline newPolyline = new()
-                {
-                    ConstantWidth = sourcePolyline.ConstantWidth,
-                    Elevation = sourcePolyline.Elevation,
-                    Flags = sourcePolyline.Flags,
-                    Normal = sourcePolyline.Normal,
-                    Thickness = sourcePolyline.Thickness
-                };
-
-                foreach (LwPolyline.Vertex sourceVertex in
-                    sourcePolyline.Vertices)
-                {
-                    newPolyline.Vertices.Add(
-                        new LwPolyline.Vertex(
-                            new XY(
-                                sourceVertex.Location.X,
-                                sourceVertex.Location.Y
-                            )
-                        )
-                        {
-                            Bulge = sourceVertex.Bulge,
-                            CurveTangent = sourceVertex.CurveTangent,
-                            EndWidth = sourceVertex.EndWidth,
-                            Flags = sourceVertex.Flags,
-                            Id = sourceVertex.Id,
-                            StartWidth = sourceVertex.StartWidth
-                        }
-                    );
-                }
-
-                newEntity = newPolyline;
-                break;
-            }
-
-            case Polyline2D sourcePolyline:
-            {
-                Polyline2D newPolyline = new()
-                {
-                    Elevation = sourcePolyline.Elevation,
-                    EndWidth = sourcePolyline.EndWidth,
-                    Flags = sourcePolyline.Flags,
-                    MatchVerticesEntityProperties = true,
-                    Normal = sourcePolyline.Normal,
-                    SmoothSurface = sourcePolyline.SmoothSurface,
-                    StartWidth = sourcePolyline.StartWidth,
-                    Thickness = sourcePolyline.Thickness
-                };
-
-                foreach (Vertex2D sourceVertex in sourcePolyline.Vertices)
-                {
-                    newPolyline.Vertices.Add(
-                        new Vertex2D(
-                            new XYZ(
-                                sourceVertex.Location.X,
-                                sourceVertex.Location.Y,
-                                sourceVertex.Location.Z
-                            )
-                        )
-                        {
-                            Bulge = sourceVertex.Bulge,
-                            CurveTangent = sourceVertex.CurveTangent,
-                            EndWidth = sourceVertex.EndWidth,
-                            Flags = sourceVertex.Flags,
-                            Id = sourceVertex.Id,
-                            StartWidth = sourceVertex.StartWidth
-                        }
-                    );
-                }
-
-                newEntity = newPolyline;
-                break;
-            }
-
-            default:
-                return null;
-        }
-
-        CopyCleanEntityProperties(
-            sourceEntity,
-            newEntity,
-            targetDocument
-        );
-
-        return newEntity;
-    }
-
-    private static void CopyCleanEntityProperties(
-        Entity sourceEntity,
-        Entity targetEntity,
-        CadDocument targetDocument
-    )
-    {
-        targetEntity.Layer = GetOrCreateCleanLayer(
-            sourceEntity.Layer,
-            targetDocument
-        );
-        targetEntity.LineType = GetOrCreateCleanLineType(
-            sourceEntity.LineType,
-            targetDocument
-        );
-        targetEntity.Color = sourceEntity.Color;
-        targetEntity.LineTypeScale = sourceEntity.LineTypeScale;
-        targetEntity.LineWeight = sourceEntity.LineWeight;
-        targetEntity.Transparency = sourceEntity.Transparency;
-        targetEntity.IsInvisible = false;
-    }
-
-    private static Layer GetOrCreateCleanLayer(
-        Layer sourceLayer,
-        CadDocument targetDocument
-    )
-    {
-        if (targetDocument.Layers.TryGetValue(
-            sourceLayer.Name,
-            out Layer targetLayer
-        ))
-        {
-            CopyScalarTableEntryProperties(sourceLayer, targetLayer);
-            return targetLayer;
-        }
-
-        Layer clonedLayer = (Layer)sourceLayer.Clone();
-        RemoveExtendedDictionaryFromClone(clonedLayer);
-        targetDocument.Layers.Add(clonedLayer);
-        return clonedLayer;
-    }
-
-    private static LineType GetOrCreateCleanLineType(
-        LineType sourceLineType,
-        CadDocument targetDocument
-    )
-    {
-        if (targetDocument.LineTypes.TryGetValue(
-            sourceLineType.Name,
-            out LineType targetLineType
-        ))
-        {
-            CopyScalarTableEntryProperties(
-                sourceLineType,
-                targetLineType
-            );
-            return targetLineType;
-        }
-
-        LineType clonedLineType =
-            (LineType)sourceLineType.Clone();
-
-        RemoveExtendedDictionaryFromClone(clonedLineType);
-        targetDocument.LineTypes.Add(clonedLineType);
-        return clonedLineType;
-    }
-
-    /// <summary>
-    /// AC1015 새 문서에 ACadSharp가 자동으로 넣는 최신 버전용 기본
-    /// 객체를 제거한다. 현재 변환 대상에는 TABLE, MATERIAL 지정,
-    /// 주석 축척 또는 MLEADER가 없으므로 도면 형상에는 영향을 주지 않는다.
-    /// </summary>
-    private static void RemoveModernDefaultObjects(
-        CadDocument document
-    )
-    {
-        document.DictionaryVariables?.Remove(
-            DictionaryVariable.CurrentTableStyle
-        );
-        document.DictionaryVariables?.Remove(
-            DictionaryVariable.CurrentAnnotationScale
-        );
-        document.DictionaryVariables?.Remove(
-            DictionaryVariable.CurrentMultiLeaderStyle
-        );
-        document.DictionaryVariables?.Remove("CVIEWDETAILSTYLE");
-        document.DictionaryVariables?.Remove("CVIEWSECTIONSTYLE");
-
-        document.TableStyles?.Clear();
-        document.Materials?.Clear();
-        document.Scales?.Clear();
-        document.MLeaderStyles?.Clear();
-
-        document.RootDictionary?.Remove(CadDictionary.AcadTableStyle);
-        document.RootDictionary?.Remove(CadDictionary.AcadMaterial);
-        document.RootDictionary?.Remove(CadDictionary.AcadScaleList);
-        document.RootDictionary?.Remove(CadDictionary.AcadMLeaderStyle);
-    }
-
-    private static void RemoveGeneratedViewports(
-        CadDocument document
-    )
-    {
-        foreach (BlockRecord block in document.BlockRecords)
-        {
-            List<Viewport> viewports = block.Entities
-                .OfType<Viewport>()
-                .ToList();
-
-            foreach (Viewport viewport in viewports)
-            {
-                block.Entities.Remove(viewport);
-            }
-        }
-    }
-
-    /// <summary>
-    /// 원본의 선종류, 문자 스타일, 치수 스타일을 새 문서에 먼저 만든다.
-    /// 기본 Standard처럼 삭제할 수 없는 동명 항목은 속성을 덮어쓰고,
-    /// 그 외 항목은 Clone하여 새 테이블에 등록한다.
-    /// </summary>
-    private static void CopySourceDrawingStyles(
-        CadDocument sourceDocument,
-        CadDocument targetDocument
-    )
-    {
-        foreach (LineType sourceLineType in sourceDocument.LineTypes)
-        {
-            if (targetDocument.LineTypes.TryGetValue(
-                sourceLineType.Name,
-                out LineType targetLineType
-            ))
-            {
-                CopyScalarTableEntryProperties(
-                    sourceLineType,
-                    targetLineType
-                );
-            }
-            else
-            {
-                LineType clonedLineType =
-                    (LineType)sourceLineType.Clone();
-
-                RemoveExtendedDictionaryFromClone(clonedLineType);
-                targetDocument.LineTypes.Add(clonedLineType);
-            }
-        }
-
-        foreach (TextStyle sourceTextStyle in sourceDocument.TextStyles)
-        {
-            if (targetDocument.TextStyles.TryGetValue(
-                sourceTextStyle.Name,
-                out TextStyle targetTextStyle
-            ))
-            {
-                CopyScalarTableEntryProperties(
-                    sourceTextStyle,
-                    targetTextStyle
-                );
-            }
-            else
-            {
-                TextStyle clonedTextStyle =
-                    (TextStyle)sourceTextStyle.Clone();
-
-                RemoveExtendedDictionaryFromClone(clonedTextStyle);
-                targetDocument.TextStyles.Add(clonedTextStyle);
-            }
-        }
-
-        foreach (DimensionStyle sourceDimensionStyle in
-            sourceDocument.DimensionStyles)
-        {
-            if (targetDocument.DimensionStyles.TryGetValue(
-                sourceDimensionStyle.Name,
-                out DimensionStyle targetDimensionStyle
-            ))
-            {
-                CopyScalarTableEntryProperties(
-                    sourceDimensionStyle,
-                    targetDimensionStyle
-                );
-
-                ReconnectDimensionStyleReferences(
-                    sourceDimensionStyle,
-                    targetDimensionStyle,
-                    targetDocument
-                );
-            }
-            else
-            {
-                DimensionStyle clonedDimensionStyle =
-                    (DimensionStyle)sourceDimensionStyle.Clone();
-
-                RemoveExtendedDictionaryFromClone(
-                    clonedDimensionStyle
-                );
-                ReconnectDimensionStyleReferences(
-                    sourceDimensionStyle,
-                    clonedDimensionStyle,
-                    targetDocument
-                );
-                targetDocument.DimensionStyles.Add(
-                    clonedDimensionStyle
-                );
-            }
-        }
-    }
-
-    /// <summary>
-    /// Handle, Owner 및 다른 CAD 객체 참조를 제외한 공개 설정값을
-    /// 동명 기본 스타일에 복사한다.
-    /// </summary>
-    private static void CopyScalarTableEntryProperties(
-        TableEntry sourceEntry,
-        TableEntry targetEntry
-    )
-    {
-        HashSet<string> excludedProperties = new(
-            StringComparer.Ordinal
-        )
-        {
-            "Document",
-            "Handle",
-            "Name",
-            "ObjectName",
-            "ObjectType",
-            "Owner",
-            "SubclassMarker"
-        };
-
-        foreach (PropertyInfo property in
-            sourceEntry.GetType().GetProperties(
-                BindingFlags.Instance | BindingFlags.Public
-            ))
-        {
-            if (!property.CanRead ||
-                !property.CanWrite ||
-                property.GetIndexParameters().Length > 0 ||
-                excludedProperties.Contains(property.Name) ||
-                typeof(CadObject).IsAssignableFrom(
-                    property.PropertyType
-                ))
-            {
-                continue;
-            }
-
-            try
-            {
-                object? value = property.GetValue(sourceEntry);
-                property.SetValue(targetEntry, value);
-            }
-            catch
-            {
-                // 버전별 계산 속성이나 유효 범위가 다른 값은 건너뛰고
-                // 나머지 스타일 설정을 계속 복사한다.
-            }
-        }
-    }
-
-    private static void ReconnectDimensionStyleReferences(
-        DimensionStyle sourceStyle,
-        DimensionStyle targetStyle,
-        CadDocument targetDocument
-    )
-    {
-        if (sourceStyle.Style != null &&
-            targetDocument.TextStyles.TryGetValue(
-                sourceStyle.Style.Name,
-                out TextStyle textStyle
-            ))
-        {
-            targetStyle.Style = textStyle;
-        }
-
-        targetStyle.LineType = ResolveLineType(
-            sourceStyle.LineType,
-            targetDocument
-        );
-        targetStyle.LineTypeExt1 = ResolveLineType(
-            sourceStyle.LineTypeExt1,
-            targetDocument
-        );
-        targetStyle.LineTypeExt2 = ResolveLineType(
-            sourceStyle.LineTypeExt2,
-            targetDocument
-        );
-
-        targetStyle.LeaderArrow = ResolveDimensionArrowBlock(
-            sourceStyle.LeaderArrow,
-            targetDocument
-        );
-        targetStyle.ArrowBlock = ResolveDimensionArrowBlock(
-            sourceStyle.ArrowBlock,
-            targetDocument
-        );
-        targetStyle.DimArrow1 = ResolveDimensionArrowBlock(
-            sourceStyle.DimArrow1,
-            targetDocument
-        );
-        targetStyle.DimArrow2 = ResolveDimensionArrowBlock(
-            sourceStyle.DimArrow2,
-            targetDocument
-        );
-    }
-
-    private static LineType? ResolveLineType(
-        LineType? sourceLineType,
-        CadDocument targetDocument
-    )
-    {
-        if (sourceLineType == null)
-        {
-            return null;
-        }
-
-        return targetDocument.LineTypes.TryGetValue(
-            sourceLineType.Name,
-            out LineType targetLineType
-        )
-            ? targetLineType
-            : null;
-    }
-
-    private static BlockRecord? ResolveDimensionArrowBlock(
-        BlockRecord? sourceBlock,
-        CadDocument targetDocument
-    )
-    {
-        if (sourceBlock == null)
-        {
-            return null;
-        }
-
-        if (targetDocument.BlockRecords.TryGetValue(
-            sourceBlock.Name,
-            out BlockRecord targetBlock
-        ))
-        {
-            return targetBlock;
-        }
-
-        BlockRecord clonedBlock =
-            (BlockRecord)sourceBlock.Clone();
-
-        RemoveExtendedDictionaryFromClone(clonedBlock);
-
-        foreach (Entity entity in clonedBlock.Entities)
-        {
-            RemoveExtendedDictionaryFromClone(entity);
-        }
-
-        targetDocument.BlockRecords.Add(clonedBlock);
-        return clonedBlock;
-    }
-
-    /// <summary>
-    /// 원본의 모든 Paper Space Layout을 새 문서에 재구성한다.
-    /// 기본 *Paper_Space Layout은 새 문서의 기본 Layout을 재사용하고,
-    /// 나머지는 각각 새 Layout과 BlockRecord로 생성한다.
-    /// </summary>
-    private static void CopyPaperSpaceLayouts(
-        CadDocument sourceDocument,
-        CadDocument targetDocument,
-        List<string> skippedEntityTypes
-    )
-    {
-        if (sourceDocument.Layouts == null ||
-            targetDocument.Layouts == null)
-        {
-            return;
-        }
-
-        List<Layout> sourcePaperLayouts =
-            sourceDocument.Layouts
-                .Where(layout => layout.IsPaperSpace)
-                .OrderBy(layout => layout.TabOrder)
-                .ToList();
-
-        if (sourcePaperLayouts.Count == 0)
-        {
-            return;
-        }
-
-        Layout sourcePrimaryLayout =
-            sourcePaperLayouts.FirstOrDefault(layout =>
-                string.Equals(
-                    layout.AssociatedBlock?.Name,
-                    BlockRecord.PaperSpaceName,
-                    StringComparison.OrdinalIgnoreCase
-                )
-            ) ?? sourcePaperLayouts[0];
-
-        Layout targetPrimaryLayout =
-            targetDocument.PaperSpace.Layout
-            ?? throw new Exception(
-                "새 DWG의 기본 Paper Space Layout을 찾지 못했습니다."
-            );
-
-        CopySinglePaperSpaceLayout(
-            sourcePrimaryLayout,
-            targetPrimaryLayout,
-            targetDocument,
-            skippedEntityTypes,
-            false
-        );
-
-        foreach (Layout sourceLayout in sourcePaperLayouts)
-        {
-            if (ReferenceEquals(sourceLayout, sourcePrimaryLayout))
-            {
-                continue;
-            }
-
-            string blockName = sourceLayout.AssociatedBlock?.Name
-                ?? throw new Exception(
-                    $"Layout '{sourceLayout.Name}'의 Paper Space 블록을 찾지 못했습니다."
-                );
-
-            if (targetDocument.BlockRecords.Contains(blockName))
-            {
-                throw new Exception(
-                    $"Layout '{sourceLayout.Name}'의 블록 이름이 중복됩니다: " +
-                    blockName
-                );
-            }
-
-            Layout targetLayout = new(
-                sourceLayout.Name,
-                blockName
-            );
-
-            CopySinglePaperSpaceLayout(
-                sourceLayout,
-                targetLayout,
-                targetDocument,
-                skippedEntityTypes,
-                true
-            );
-        }
-    }
-
-    private static void CopySinglePaperSpaceLayout(
-        Layout sourceLayout,
-        Layout targetLayout,
-        CadDocument targetDocument,
-        List<string> skippedEntityTypes,
-        bool addLayoutToDocument
-    )
-    {
-        CopyWritableLayoutProperties(
-            sourceLayout,
-            targetLayout
-        );
-
-        RemoveExtendedDictionaryFromClone(targetLayout);
-        RemoveExtendedDictionaryFromClone(
-            targetLayout.AssociatedBlock
-        );
-
-        targetLayout.AssociatedBlock.Entities.Clear();
-
-        foreach (Entity sourceEntity in
-            sourceLayout.AssociatedBlock.Entities)
-        {
-            if (!IsSupportedCleanOutputEntity(sourceEntity))
-            {
-                skippedEntityTypes.Add(
-                    $"Layout {sourceLayout.Name}: {sourceEntity.ObjectName}"
-                );
-                continue;
-            }
-
-            Entity clonedEntity =
-                (Entity)sourceEntity.Clone();
-
-            RemoveExtendedDictionaryFromClone(clonedEntity);
-            targetLayout.AssociatedBlock.Entities.Add(clonedEntity);
-        }
-
-        if (addLayoutToDocument)
-        {
-            targetDocument.Layouts.Add(targetLayout);
-        }
-
-        foreach (Dimension dimension in
-            targetLayout.AssociatedBlock.Entities.OfType<Dimension>())
-        {
-            dimension.UpdateBlock();
-        }
-
-        RestoreLastActiveLayoutViewport(
-            sourceLayout,
-            targetLayout
-        );
-    }
-
-    /// <summary>
-    /// Layout과 PlotSettings의 단순 설정값만 복사한다.
-    /// 문서·Owner·Block·Viewport·UCS 참조는 새 문서에서 다시 연결한다.
-    /// </summary>
-    private static void CopyWritableLayoutProperties(
-        Layout sourceLayout,
-        Layout targetLayout
-    )
-    {
-        HashSet<string> excludedProperties = new(
-            StringComparer.Ordinal
-        )
-        {
-            "AssociatedBlock",
-            "BaseUCS",
-            "Document",
-            "Handle",
-            "IsPaperSpace",
-            "LastActiveViewport",
-            "ObjectName",
-            "ObjectType",
-            "Owner",
-            "PaperViewport",
-            "SubclassMarker",
-            "UCS",
-            "Viewports"
-        };
-
-        foreach (PropertyInfo property in
-            typeof(Layout).GetProperties(
-                BindingFlags.Instance | BindingFlags.Public
-            ))
-        {
-            if (!property.CanRead ||
-                !property.CanWrite ||
-                property.GetIndexParameters().Length > 0 ||
-                excludedProperties.Contains(property.Name))
-            {
-                continue;
-            }
-
-            try
-            {
-                object? value = property.GetValue(sourceLayout);
-                property.SetValue(targetLayout, value);
-            }
-            catch
-            {
-                // 라이브러리 버전에 따라 읽기 전용에 가까운 계산 속성이
-                // 포함될 수 있으므로 복사 가능한 Layout 설정만 유지한다.
-            }
-        }
-    }
-
-    private static void RestoreLastActiveLayoutViewport(
-        Layout sourceLayout,
-        Layout targetLayout
-    )
-    {
-        List<Viewport> sourceViewports =
-            sourceLayout.Viewports?.ToList()
-            ?? new List<Viewport>();
-        List<Viewport> targetViewports =
-            targetLayout.Viewports?.ToList()
-            ?? new List<Viewport>();
-
-        if (targetViewports.Count == 0)
-        {
-            return;
-        }
-
-        int sourceIndex = sourceLayout.LastActiveViewport == null
-            ? 0
-            : sourceViewports.FindIndex(viewport =>
-                ReferenceEquals(
-                    viewport,
-                    sourceLayout.LastActiveViewport
-                ) ||
-                viewport.Handle ==
-                    sourceLayout.LastActiveViewport.Handle
-            );
-
-        if (sourceIndex < 0 || sourceIndex >= targetViewports.Count)
-        {
-            sourceIndex = 0;
-        }
-
-        FieldInfo? lastViewportField =
-            typeof(Layout).GetField(
-                "_lastViewport",
-                BindingFlags.Instance | BindingFlags.NonPublic
-            );
-
-        lastViewportField?.SetValue(
-            targetLayout,
-            targetViewports[sourceIndex]
-        );
-    }
-
-    /// <summary>
-    /// 새 문서의 Model Space 범위와 활성 뷰를 실제 객체 위치에 맞춘다.
-    /// 활성 뷰 속성은 ACadSharp 버전에 따라 이름/노출 방식이 달라질 수
-    /// 있어, 존재하는 속성만 반영하고 없어도 저장 자체는 계속한다.
-    /// </summary>
-    private static void UpdateCleanDocumentDisplayBounds(
-        CadDocument document
-    )
-    {
-        bool hasBounds = false;
-        double minX = 0.0;
-        double minY = 0.0;
-        double minZ = 0.0;
-        double maxX = 0.0;
-        double maxY = 0.0;
-        double maxZ = 0.0;
-
-        foreach (Entity entity in document.Entities)
-        {
-            try
-            {
-                var box = entity.GetBoundingBox();
-
-                if (!double.IsFinite(box.Min.X) ||
-                    !double.IsFinite(box.Min.Y) ||
-                    !double.IsFinite(box.Min.Z) ||
-                    !double.IsFinite(box.Max.X) ||
-                    !double.IsFinite(box.Max.Y) ||
-                    !double.IsFinite(box.Max.Z))
-                {
-                    continue;
-                }
-
-                if (!hasBounds)
-                {
-                    minX = box.Min.X;
-                    minY = box.Min.Y;
-                    minZ = box.Min.Z;
-                    maxX = box.Max.X;
-                    maxY = box.Max.Y;
-                    maxZ = box.Max.Z;
-                    hasBounds = true;
-                    continue;
-                }
-
-                minX = Math.Min(minX, box.Min.X);
-                minY = Math.Min(minY, box.Min.Y);
-                minZ = Math.Min(minZ, box.Min.Z);
-                maxX = Math.Max(maxX, box.Max.X);
-                maxY = Math.Max(maxY, box.Max.Y);
-                maxZ = Math.Max(maxZ, box.Max.Z);
-            }
-            catch
-            {
-                // 일부 객체가 바운딩박스를 지원하지 않아도 다른 객체의
-                // 유효한 범위로 초기 화면을 구성한다.
-            }
-        }
-
-        if (!hasBounds)
-        {
-            return;
-        }
-
-        document.Header.ModelSpaceExtMin =
-            new XYZ(minX, minY, minZ);
-        document.Header.ModelSpaceExtMax =
-            new XYZ(maxX, maxY, maxZ);
-
-        double width = Math.Max(maxX - minX, 1.0);
-        double height = Math.Max(maxY - minY, 1.0);
-        double centerX = (minX + maxX) / 2.0;
-        double centerY = (minY + maxY) / 2.0;
-
-        UpdateActiveModelView(
-            document,
-            centerX,
-            centerY,
-            width * 1.10,
-            height * 1.10
-        );
-    }
-
-    private static void UpdateActiveModelView(
-        CadDocument document,
-        double centerX,
-        double centerY,
-        double viewWidth,
-        double viewHeight
-    )
-    {
-        if (!document.VPorts.TryGetValue(
-            VPort.DefaultName,
-            out VPort activeVPort
-        ))
-        {
-            return;
-        }
-
-        // VPORT 테이블 레코드의 실제 중심 속성은 ViewCenter가 아니라
-        // Center다. 중심·높이·비율을 한 번에 맞춰 AutoCAD가 *Active
-        // 레코드를 다시 만들 필요가 없도록 한다.
-        activeVPort.Center = new XY(centerX, centerY);
-        activeVPort.ViewHeight = viewHeight;
-        activeVPort.AspectRatio = viewWidth / viewHeight;
-
-        // 새 CadDocument의 기본값은 Grid 표시가 켜져 있으므로, 원본처럼
-        // 파일을 열었을 때 F7을 누르지 않아도 그리드가 보이지 않게 한다.
-        activeVPort.ShowGrid = false;
-    }
-
-    private static void SetWritablePropertyIfCompatible(
-        object target,
-        string propertyName,
-        object value
-    )
-    {
-        PropertyInfo? property = target.GetType().GetProperty(
-            propertyName,
-            BindingFlags.Instance | BindingFlags.Public
-        );
-
-        if (property?.CanWrite == true &&
-            property.PropertyType.IsInstanceOfType(value))
-        {
-            property.SetValue(target, value);
-        }
-    }
-
-    /// <summary>
-    /// 현재 프로그램이 읽고 이동·크기 변경할 수 있는 출력 객체만 허용한다.
-    /// 지원하지 않는 Proxy, Hatch, Underlay 등을 그대로 복사하지 않아
-    /// 원본의 잘못된 외부 참조가 새 DWG에 유입되는 것을 막는다.
-    /// </summary>
-    private static bool IsSupportedCleanOutputEntity(
-        Entity entity
-    )
-    {
-        return entity is Line or
-            Arc or
-            Circle or
-            LwPolyline or
-            Polyline2D or
-            TextEntity or
-            MText or
-            Dimension or
-            Insert;
-    }
-
-    /// <summary>
-    /// ACadSharp의 CadObject.Clone()이 함께 복제하는 XDictionary를 제거한다.
-    /// 해당 속성의 setter가 internal이므로 private 필드를 안전하게 찾아
-    /// 존재할 때만 비운다. 라이브러리 구현이 달라 필드가 없으면 건너뛴다.
-    /// </summary>
-    private static void RemoveExtendedDictionaryFromClone(
-        CadObject clonedObject
-    )
-    {
-        FieldInfo? dictionaryField = typeof(CadObject).GetField(
-            "_xdictionary",
-            BindingFlags.Instance | BindingFlags.NonPublic
-        );
-
-        dictionaryField?.SetValue(clonedObject, null);
-
-        if (clonedObject is Dimension dimension &&
-            dimension.Block != null)
-        {
-            dictionaryField?.SetValue(dimension.Block, null);
-
-            foreach (Entity blockEntity in dimension.Block.Entities)
-            {
-                dictionaryField?.SetValue(blockEntity, null);
-            }
-        }
-
-        if (clonedObject is Insert insert &&
-            insert.Block != null)
-        {
-            dictionaryField?.SetValue(insert.Block, null);
-
-            foreach (Entity blockEntity in insert.Block.Entities)
-            {
-                dictionaryField?.SetValue(blockEntity, null);
-            }
-        }
-    }
-
     private static string GetAvailableOutputPath(string desiredPath)
     {
         if (!File.Exists(desiredPath))
@@ -7194,131 +5160,6 @@ internal static class Program_V2
                 return candidatePath;
             }
         }
-    }
-
-    /// <summary>
-    /// 저장 전에 중복 객체와 대표적인 잘못된 좌표를 검사한다.
-    /// </summary>
-    private static void ValidateEntitiesBeforeSave(
-        CadDocument document
-    )
-    {
-        HashSet<Entity> seen = new();
-
-        foreach (Entity entity in document.Entities)
-        {
-            if (!seen.Add(entity))
-            {
-                throw new Exception(
-                    "같은 Entity 객체가 중복 등록되어 있습니다. " +
-                    $"Handle={entity.Handle}, Type={entity.ObjectName}"
-                );
-            }
-
-            switch (entity)
-            {
-                case Line line:
-                    ValidateFinitePoint(
-                        line.StartPoint.X,
-                        line.StartPoint.Y,
-                        line.StartPoint.Z,
-                        entity,
-                        "LINE 시작점"
-                    );
-                    ValidateFinitePoint(
-                        line.EndPoint.X,
-                        line.EndPoint.Y,
-                        line.EndPoint.Z,
-                        entity,
-                        "LINE 끝점"
-                    );
-                    break;
-
-                case Arc arc:
-                    ValidateFinitePoint(
-                        arc.Center.X,
-                        arc.Center.Y,
-                        arc.Center.Z,
-                        entity,
-                        "ARC 중심"
-                    );
-
-                    if (!double.IsFinite(arc.Radius) ||
-                        arc.Radius <= 0.0)
-                    {
-                        throw new Exception(
-                            "잘못된 ARC 반지름입니다. " +
-                            $"Handle={arc.Handle}, Radius={arc.Radius}"
-                        );
-                    }
-                    break;
-
-                case Circle circle:
-                    ValidateFinitePoint(
-                        circle.Center.X,
-                        circle.Center.Y,
-                        circle.Center.Z,
-                        entity,
-                        "CIRCLE 중심"
-                    );
-
-                    if (!double.IsFinite(circle.Radius) ||
-                        circle.Radius <= 0.0)
-                    {
-                        throw new Exception(
-                            "잘못된 CIRCLE 반지름입니다. " +
-                            $"Handle={circle.Handle}, Radius={circle.Radius}"
-                        );
-                    }
-                    break;
-
-                case LwPolyline polyline:
-                    if (polyline.Vertices.Count < 2)
-                    {
-                        throw new Exception(
-                            "꼭짓점이 부족한 LWPOLYLINE입니다. " +
-                            $"Handle={polyline.Handle}, " +
-                            $"Vertices={polyline.Vertices.Count}"
-                        );
-                    }
-
-                    foreach (var vertex in polyline.Vertices)
-                    {
-                        if (!double.IsFinite(vertex.Location.X) ||
-                            !double.IsFinite(vertex.Location.Y) ||
-                            !double.IsFinite(vertex.Bulge))
-                        {
-                            throw new Exception(
-                                "잘못된 LWPOLYLINE 좌표입니다. " +
-                                $"Handle={polyline.Handle}"
-                            );
-                        }
-                    }
-                    break;
-            }
-        }
-    }
-
-    private static void ValidateFinitePoint(
-        double x,
-        double y,
-        double z,
-        Entity entity,
-        string pointName
-    )
-    {
-        if (double.IsFinite(x) &&
-            double.IsFinite(y) &&
-            double.IsFinite(z))
-        {
-            return;
-        }
-
-        throw new Exception(
-            $"{pointName} 좌표가 잘못되었습니다. " +
-            $"Handle={entity.Handle}, " +
-            $"Point=({x}, {y}, {z})"
-        );
     }
 
     internal sealed class DrawingData
@@ -7494,7 +5335,7 @@ internal static class Program_V2
         double width = panelBase.Width;
         double height = panelBase.Height;
 
-        if (width <= 0.000001 || height <= 0.000001)
+        if (width <= Rules.GeometryEpsilon || height <= Rules.GeometryEpsilon)
         {
             return false;
         }
@@ -7503,12 +5344,12 @@ internal static class Program_V2
         // 최종 두께 패널 판정과 방향 결정에는 이 값을 사용하지 않는다.
         double normalizedWidth = Math.Round(
             width,
-            6,
+            Rules.DimensionComparisonDecimals,
             MidpointRounding.AwayFromZero
         );
         double normalizedHeight = Math.Round(
             height,
-            6,
+            Rules.DimensionComparisonDecimals,
             MidpointRounding.AwayFromZero
         );
 
