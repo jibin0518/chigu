@@ -36,13 +36,13 @@ internal static class Program_V2
         public const int DimensionComparisonDecimals = 6;
 
         // 모서리 구멍: 기존 배율 계산 후 반지름을 이 간격으로 반올림
-        public const double CornerHoleRadiusStep = 2.5;
-        public const double MinimumCornerHoleRadius = 5.0;
+        public const double CornerHoleRadiusStep = DwgGeometryDefaults.CornerHoleRadiusStep;
+        public const double MinimumCornerHoleRadius = DwgGeometryDefaults.MinimumCornerHoleRadius;
         public const int MaximumCornerHoleCount = 4;
         public const int MinimumCornerHoleCount = 2;
 
         // 16꼭짓점: 연결 호 반지름 = 주 호 반지름 - 연결 여유
-        public const double Vertex16ConnectionOffset = 4.5;
+        public const double Vertex16ConnectionOffset = DwgGeometryDefaults.Vertex16ConnectionOffset;
         public const double Vertex16SizeAllowance = 0.5;
         public const double Vertex16FallbackSideInset = 18.0;
         public const double QuarterArcBulge = 0.4142135623730950488;
@@ -282,6 +282,22 @@ internal static class Program_V2
         DwgConversionRequest request
     )
     {
+        if (!double.IsFinite(request.CornerHoleRadiusStep) || request.CornerHoleRadiusStep <= 0.0 ||
+            !double.IsFinite(request.MinimumCornerHoleRadius) || request.MinimumCornerHoleRadius <= 0.0 ||
+            !double.IsFinite(request.Vertex16ConnectionOffset) || request.Vertex16ConnectionOffset < 0.0)
+        {
+            throw new ArgumentException("반지름 반올림 단위와 최소 반지름은 0보다 커야 하며, " +
+                "16패널 연결 여유는 0 이상이어야 합니다.");
+        }
+
+        string outputFileName = DwgOutputFileName.Create(
+            request.OutputFileNamePattern,
+            request.InputPath,
+            request.TargetWidth,
+            request.TargetHeight,
+            request.TargetThickness
+        );
+
         var context = LoadDwgProcessingContext(
             request.InputPath,
             request.DebugOutputEnabled
@@ -298,7 +314,10 @@ internal static class Program_V2
         {
             TargetWidth = request.TargetWidth,
             TargetHeight = request.TargetHeight,
-            TargetThickness = request.TargetThickness
+            TargetThickness = request.TargetThickness,
+            CornerHoleRadiusStep = request.CornerHoleRadiusStep,
+            MinimumCornerHoleRadius = request.MinimumCornerHoleRadius,
+            Vertex16ConnectionOffset = request.Vertex16ConnectionOffset
         };
 
         if (request.LayoutTargets.Count > 0)
@@ -340,17 +359,9 @@ internal static class Program_V2
 
         Directory.CreateDirectory(outputDirectory);
 
-        string fileName =
-            Path.GetFileNameWithoutExtension(request.InputPath);
-
         string outputPath = Path.Combine(
             outputDirectory,
-            $"{fileName}_{resizeInput.TargetWidth:0.###}x" +
-            $"{resizeInput.TargetHeight:0.###}" +
-            (resizeInput.TargetThickness.HasValue
-                ? $"x{resizeInput.TargetThickness.Value:0.###}"
-                : string.Empty) +
-            "_v2.dwg"
+            outputFileName
         );
 
         outputPath = GetAvailableOutputPath(outputPath);
@@ -493,7 +504,10 @@ internal static class Program_V2
                     target.TargetWidth ?? globalResizeInput.TargetWidth,
                 TargetHeight =
                     target.TargetHeight ?? globalResizeInput.TargetHeight,
-                TargetThickness = effectiveLayoutThickness
+                TargetThickness = effectiveLayoutThickness,
+                CornerHoleRadiusStep = globalResizeInput.CornerHoleRadiusStep,
+                MinimumCornerHoleRadius = globalResizeInput.MinimumCornerHoleRadius,
+                Vertex16ConnectionOffset = globalResizeInput.Vertex16ConnectionOffset
             };
 
             double effectiveTargetThickness =
@@ -2634,7 +2648,8 @@ internal static class Program_V2
                 panelHeightDelta,
                 dimensionWidthDelta,
                 dimensionHeightDelta,
-                processedHandles
+                processedHandles,
+                input
             );
 
         }
@@ -2644,13 +2659,14 @@ internal static class Program_V2
 
         // 원이 없고 바깥 사각형 안에 닫힌 4·8꼭짓점 도형이 있으면,
         // 두 도형의 가로/세로 크기 차이를 재생성 여유값으로 사용한다.
-        // 재생성 크기 = 목표값 - 두 도형 크기 차이 - 4.5 - 4.5 - 0.5
+        // 재생성 크기 = 목표값 - 두 도형 크기 차이 - 연결 여유 - 연결 여유 - 0.5
         // 기준 패널이 없으면 양쪽 기본 간격, 연결 여유, 가공 여유를 차례로 차감한다.
         (double vertex16TargetWidth, double vertex16TargetHeight) =
             GetVertex16TargetSize(
                 panelGroups,
                 input.TargetWidth,
-                input.TargetHeight
+                input.TargetHeight,
+                input.Vertex16ConnectionOffset
             );
 
 
@@ -2659,7 +2675,8 @@ internal static class Program_V2
             panelGroups,
             vertex16TargetWidth,
             vertex16TargetHeight,
-            cornerHoleRadius
+            cornerHoleRadius,
+            input.Vertex16ConnectionOffset
         );
     }
 
@@ -2879,7 +2896,8 @@ internal static class Program_V2
         double heightDelta,
         double dimensionWidthDelta,
         double dimensionHeightDelta,
-        ISet<string> processedHandles
+        ISet<string> processedHandles,
+        ResizeInput input
     )
     {
         EntityData basePolyline = panel.BasePolyline;
@@ -2948,7 +2966,9 @@ internal static class Program_V2
                     holeCircle,
                     basePolyline,
                     widthDelta,
-                    heightDelta
+                    heightDelta,
+                    input.CornerHoleRadiusStep,
+                    input.MinimumCornerHoleRadius
                 );
 
                 continue;
@@ -3046,8 +3066,8 @@ internal static class Program_V2
     /// - 그 안에 완전히 포함된 닫힌 4·8꼭짓점 폴리선이 하나 이상 있음
     ///
     /// 기준 패널이 있으면:
-    /// X = 목표 X - 바깥/안쪽 도형 가로 크기 차이 - 4.5 - 4.5 - 0.5
-    /// Y = 목표 Y - 바깥/안쪽 도형 세로 크기 차이 - 4.5 - 4.5 - 0.5
+    /// X = 목표 X - 바깥/안쪽 도형 가로 크기 차이 - 연결 여유 - 연결 여유 - 0.5
+    /// Y = 목표 Y - 바깥/안쪽 도형 세로 크기 차이 - 연결 여유 - 연결 여유 - 0.5
     ///
     /// 기준 패널이 없으면:
     /// X = 목표 X - 21
@@ -3056,7 +3076,8 @@ internal static class Program_V2
     private static (double Width, double Height) GetVertex16TargetSize(
         IReadOnlyList<PanelGroup> panelGroups,
         double targetWidth,
-        double targetHeight
+        double targetHeight,
+        double connectionOffset
     )
     {
         foreach (PanelGroup panel in panelGroups
@@ -3133,14 +3154,14 @@ internal static class Program_V2
 
             double calculatedWidth =
                 targetWidth - widthDifference -
-                Rules.Vertex16ConnectionOffset -
-                Rules.Vertex16ConnectionOffset -
+                connectionOffset -
+                connectionOffset -
                 Rules.Vertex16SizeAllowance;
 
             double calculatedHeight =
                 targetHeight - heightDifference -
-                Rules.Vertex16ConnectionOffset -
-                Rules.Vertex16ConnectionOffset -
+                connectionOffset -
+                connectionOffset -
                 Rules.Vertex16SizeAllowance;
 
 
@@ -3165,14 +3186,14 @@ internal static class Program_V2
         double fallbackWidth = targetWidth -
             Rules.Vertex16FallbackSideInset -
             Rules.Vertex16FallbackSideInset -
-            Rules.Vertex16ConnectionOffset -
-            Rules.Vertex16ConnectionOffset -
+            connectionOffset -
+            connectionOffset -
             Rules.Vertex16SizeAllowance;
         double fallbackHeight = targetHeight -
             Rules.Vertex16FallbackSideInset -
             Rules.Vertex16FallbackSideInset -
-            Rules.Vertex16ConnectionOffset -
-            Rules.Vertex16ConnectionOffset -
+            connectionOffset -
+            connectionOffset -
             Rules.Vertex16SizeAllowance;
 
 
@@ -3239,7 +3260,8 @@ internal static class Program_V2
         IReadOnlyList<PanelGroup> panelGroups,
         double targetWidth,
         double targetHeight,
-        double? cornerHoleRadius
+        double? cornerHoleRadius,
+        double connectionOffset
     )
     {
         List<PanelGroup> normalPanels = panelGroups
@@ -3298,7 +3320,8 @@ internal static class Program_V2
                 specialPolyline,
                 targetWidth,
                 targetHeight,
-                cornerHoleRadius.Value
+                cornerHoleRadius.Value,
+                connectionOffset
             );
 
         }
@@ -3368,7 +3391,8 @@ internal static class Program_V2
         EntityData vertex16PanelData,
         double targetWidth,
         double targetHeight,
-        double holeRadius
+        double holeRadius,
+        double connectionOffset
     )
     {
         EntityData oldPanelData = vertex16PanelData;
@@ -3379,7 +3403,7 @@ internal static class Program_V2
             return;
         }
 
-        double smallRadius = holeRadius - Rules.Vertex16ConnectionOffset;
+        double smallRadius = holeRadius - connectionOffset;
         double cornerLength =
             holeRadius + smallRadius * 2.0;
 
@@ -3387,7 +3411,8 @@ internal static class Program_V2
         {
             throw new Exception(
                 $"16꼭짓점 패널 수정에 사용할 구멍 반지름이 너무 작습니다. " +
-                $"Panel={oldPanelData.Handle}, Radius={holeRadius}"
+                $"Panel={oldPanelData.Handle}, Radius={holeRadius}, " +
+                $"연결 여유={connectionOffset} (구멍 반지름보다 작게 설정하세요.)"
             );
         }
 
@@ -3566,7 +3591,7 @@ internal static class Program_V2
 
     /// <summary>
     /// 전 버전의 ResizeAndMoveCornerCircles와 같은 방식으로 처리한다.
-    /// 패널 크기 변화율의 평균으로 새 반지름을 구한 뒤 반지름 2.5 단위로 반올림하고,
+    /// 패널 크기 변화율의 평균으로 새 반지름을 구한 뒤 설정한 단위로 반올림하고,
     /// 반지름 변화분만큼 중심을 안쪽으로 보정해 외곽 쪽 간격이 유지되게 한다.
     /// </summary>
     private static bool ResizeAndMoveCornerHole(
@@ -3574,7 +3599,9 @@ internal static class Program_V2
         Circle circle,
         EntityData originalPanel,
         double widthDelta,
-        double heightDelta
+        double heightDelta,
+        double radiusStep,
+        double minimumRadius
     )
     {
         double originalWidth = originalPanel.Width;
@@ -3601,16 +3628,15 @@ internal static class Program_V2
         double averageScale = (widthScale + heightScale) / 2.0;
 
         double oldRadius = circle.Radius;
-        const double radiusStep = Rules.CornerHoleRadiusStep;
 
-        // 수정된 모서리 구멍 반지름은 2.5 배수로 반올림한다.
+        // 수정된 모서리 구멍 반지름은 설정 단위의 배수로 반올림한다.
         double newRadius = radiusStep * Math.Round(
             oldRadius * averageScale / radiusStep,
             MidpointRounding.AwayFromZero
         );
 
         // 너무 작아져 0이 되는 경우를 막는다.
-        newRadius = Math.Max(Rules.MinimumCornerHoleRadius, newRadius);
+        newRadius = Math.Max(minimumRadius, newRadius);
 
         double newDiameter = newRadius * 2.0;
 
@@ -3630,7 +3656,7 @@ internal static class Program_V2
                 MidpointRounding.AwayFromZero
             );
 
-            newRadius = Math.Max(Rules.MinimumCornerHoleRadius, newRadius);
+            newRadius = Math.Max(minimumRadius, newRadius);
         }
 
         double radiusDifference = newRadius - oldRadius;
@@ -3702,7 +3728,7 @@ internal static class Program_V2
     /// <summary>
     /// 꼭짓점이 16개인 특수 패널을 변경된 모서리 구멍 반지름에 맞춰 다시 만든다.
     /// 현재 수정된 패널 외곽 크기와 중심은 유지하고, 각 모서리를
-    /// (R-4), R, (R-4) 반지름의 90도 호 3개로 구성한다.
+    /// (R-연결 여유), R, (R-연결 여유) 반지름의 90도 호 3개로 구성한다.
     /// </summary>
     private static void AddVertex16PanelPoint(
         LwPolyline polyline,
@@ -5317,6 +5343,9 @@ internal static class Program_V2
         public double TargetWidth { get; init; }
         public double TargetHeight { get; init; }
         public double? TargetThickness { get; init; }
+        public double CornerHoleRadiusStep { get; init; } = Rules.CornerHoleRadiusStep;
+        public double MinimumCornerHoleRadius { get; init; } = Rules.MinimumCornerHoleRadius;
+        public double Vertex16ConnectionOffset { get; init; } = Rules.Vertex16ConnectionOffset;
     }
 
     internal sealed class PointData

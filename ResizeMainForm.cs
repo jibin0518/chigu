@@ -6,7 +6,10 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 namespace DwgAutoResize;
@@ -37,6 +40,10 @@ internal sealed class ResizeMainForm : Form
     private double _normalPanelGap = 100.0;
     private double _thicknessPanelGap = 30.0;
     private double _thicknessDeleteThreshold = 35.0;
+    private double _cornerHoleRadiusStep = DwgGeometryDefaults.CornerHoleRadiusStep;
+    private double _minimumCornerHoleRadius = DwgGeometryDefaults.MinimumCornerHoleRadius;
+    private double _vertex16ConnectionOffset = DwgGeometryDefaults.Vertex16ConnectionOffset;
+    private string _outputFileNamePattern = DwgOutputFileName.DefaultPattern;
     private InputFileSettingsForm? _inputFileSettingsForm;
 
     private static string UiStateSettingsFile => Path.Combine(
@@ -423,6 +430,10 @@ internal sealed class ResizeMainForm : Form
             _normalPanelGap,
             _thicknessPanelGap,
             _thicknessDeleteThreshold,
+            _cornerHoleRadiusStep,
+            _minimumCornerHoleRadius,
+            _vertex16ConnectionOffset,
+            _outputFileNamePattern,
             selectedFilePath,
             layoutSizes,
             savedAdvancedValues,
@@ -457,6 +468,10 @@ internal sealed class ResizeMainForm : Form
         _thicknessPanelGap = settingsForm.ThicknessPanelGap;
         _thicknessDeleteThreshold =
             settingsForm.ThicknessDeleteThreshold;
+        _outputFileNamePattern = settingsForm.OutputFileNamePattern;
+        _cornerHoleRadiusStep = settingsForm.CornerHoleRadiusStep;
+        _minimumCornerHoleRadius = settingsForm.MinimumCornerHoleRadius;
+        _vertex16ConnectionOffset = settingsForm.Vertex16ConnectionOffset;
 
         if (!string.IsNullOrWhiteSpace(selectedFilePath))
         {
@@ -1225,6 +1240,17 @@ internal sealed class ResizeMainForm : Form
         SaveCurrentUiState(showSuccessMessage: true);
     }
 
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == (Keys.Control | Keys.S))
+        {
+            SaveCurrentStateButton_Click(this, EventArgs.Empty);
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
     private void SaveCurrentUiState(bool showSuccessMessage)
     {
         try
@@ -1251,6 +1277,10 @@ internal sealed class ResizeMainForm : Form
                 NormalPanelGap = _normalPanelGap,
                 ThicknessPanelGap = _thicknessPanelGap,
                 ThicknessDeleteThreshold = _thicknessDeleteThreshold,
+                CornerHoleRadiusStep = _cornerHoleRadiusStep,
+                MinimumCornerHoleRadius = _minimumCornerHoleRadius,
+                Vertex16ConnectionOffset = _vertex16ConnectionOffset,
+                OutputFileNamePattern = _outputFileNamePattern,
                 AdvancedLayoutValues =
                     _advancedLayoutValuesByFilePath
                         .SelectMany(pair => pair.Value)
@@ -1377,6 +1407,15 @@ internal sealed class ResizeMainForm : Form
             )
                 ? state.ThicknessDeleteThreshold!.Value
                 : 35.0;
+            _outputFileNamePattern = string.IsNullOrWhiteSpace(state.OutputFileNamePattern)
+                ? DwgOutputFileName.DefaultPattern
+                : state.OutputFileNamePattern;
+            _cornerHoleRadiusStep = IsValidGap(state.CornerHoleRadiusStep) && state.CornerHoleRadiusStep > 0
+                ? state.CornerHoleRadiusStep!.Value : DwgGeometryDefaults.CornerHoleRadiusStep;
+            _minimumCornerHoleRadius = IsValidGap(state.MinimumCornerHoleRadius) && state.MinimumCornerHoleRadius > 0
+                ? state.MinimumCornerHoleRadius!.Value : DwgGeometryDefaults.MinimumCornerHoleRadius;
+            _vertex16ConnectionOffset = IsValidGap(state.Vertex16ConnectionOffset)
+                ? state.Vertex16ConnectionOffset!.Value : DwgGeometryDefaults.Vertex16ConnectionOffset;
 
             DataGridViewRow? selectedInputRow =
                 GetSelectedRow(InputFilesGrid);
@@ -2607,6 +2646,10 @@ internal sealed class ResizeMainForm : Form
                             ThicknessPanelGap = _thicknessPanelGap,
                             ThicknessDeleteThreshold =
                                 _thicknessDeleteThreshold,
+                            OutputFileNamePattern = _outputFileNamePattern,
+                            CornerHoleRadiusStep = _cornerHoleRadiusStep,
+                            MinimumCornerHoleRadius = _minimumCornerHoleRadius,
+                            Vertex16ConnectionOffset = _vertex16ConnectionOffset,
                             DebugOutputEnabled =
                                 _debugOutputFilePaths.Contains(inputPath),
                             LayoutTargets =
@@ -4181,9 +4224,111 @@ internal sealed class ResizeMainForm : Form
 
 internal sealed class InputFileSettingsForm : Form
 {
+    private const int DeveloperSignatureLength = 3;
+    private const string DeveloperSignatureHash =
+        "CF1447DF890EF849F19C832F9F43F9106CB6540A73FEA39620D86C05F9A7EF61";
+    private GroupBox _developerSettingsGroup = null!;
+    private string _developerSignatureInput = string.Empty;
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == (Keys.Control | Keys.S))
+        {
+            SaveButton_Click(this, EventArgs.Empty);
+            return true;
+        }
+
+        if (TryHandleDeveloperSignatureKey(keyData))
+        {
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private bool IsMouseOverDeveloperTitle()
+    {
+        if (_developerSettingsGroup == null || _developerSettingsGroup.IsDisposed)
+        {
+            return false;
+        }
+
+        Point pointer = _developerSettingsGroup.PointToClient(Cursor.Position);
+        Size titleSize = TextRenderer.MeasureText(
+            _developerSettingsGroup.Text,
+            _developerSettingsGroup.Font
+        );
+        Rectangle titleBounds = new(6, 0, titleSize.Width + 8, titleSize.Height + 6);
+        return titleBounds.Contains(pointer);
+    }
+
+    private bool TryHandleDeveloperSignatureKey(Keys keyData)
+    {
+        if (!IsMouseOverDeveloperTitle() ||
+            (keyData & (Keys.Control | Keys.Alt)) != Keys.None)
+        {
+            _developerSignatureInput = string.Empty;
+            return false;
+        }
+
+        Keys key = keyData & Keys.KeyCode;
+        if (key is Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey)
+        {
+            return false;
+        }
+
+        if ((int)key < (int)Keys.A || (int)key > (int)Keys.Z)
+        {
+            _developerSignatureInput = string.Empty;
+            return false;
+        }
+
+        char letter = (char)(int)key;
+        bool upperCase = ((keyData & Keys.Shift) != Keys.None) ^ IsKeyLocked(Keys.CapsLock);
+        if (!upperCase)
+        {
+            letter = char.ToLowerInvariant(letter);
+        }
+
+        _developerSignatureInput += letter;
+        if (_developerSignatureInput.Length > DeveloperSignatureLength)
+        {
+            _developerSignatureInput = _developerSignatureInput.Substring(
+                _developerSignatureInput.Length - DeveloperSignatureLength);
+        }
+
+        if (_developerSignatureInput.Length == DeveloperSignatureLength &&
+            string.Equals(
+                Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_developerSignatureInput))),
+                DeveloperSignatureHash,
+                StringComparison.Ordinal))
+        {
+            _developerSettingsGroup.Text = "개발자 : " + DecodeDeveloperSignature(_developerSignatureInput);
+            _developerSignatureInput = string.Empty;
+        }
+
+        // 제목 위에서 입력한 영문자는 기존 입력칸으로 전달하지 않는다.
+        return true;
+    }
+
+    private static string DecodeDeveloperSignature(string input)
+    {
+        byte[] data = Convert.FromBase64String("jJ6nayfUGyJv");
+        byte[] key = SHA256.HashData(Encoding.UTF8.GetBytes(input + ":developer-name:v1"));
+        for (int index = 0; index < data.Length; index++)
+        {
+            data[index] ^= key[index % key.Length];
+        }
+        return Encoding.UTF8.GetString(data);
+    }
+
     private readonly TextBox _normalPanelGapTextBox;
     private readonly TextBox _thicknessPanelGapTextBox;
     private readonly TextBox _thicknessDeleteThresholdTextBox;
+    private readonly TextBox _cornerHoleRadiusStepTextBox;
+    private readonly TextBox _minimumCornerHoleRadiusTextBox;
+    private readonly TextBox _vertex16ConnectionOffsetTextBox;
+    private readonly TextBox _outputFileNamePatternTextBox;
     private readonly CheckBox _useFileAdvancedSettingsCheckBox;
     private readonly CheckBox _debugOutputCheckBox;
     private readonly List<LayoutSizeInputRow> _fileLayoutRows = new();
@@ -4206,6 +4351,10 @@ internal sealed class InputFileSettingsForm : Form
     public double NormalPanelGap { get; private set; }
     public double ThicknessPanelGap { get; private set; }
     public double ThicknessDeleteThreshold { get; private set; }
+    public double CornerHoleRadiusStep { get; private set; }
+    public double MinimumCornerHoleRadius { get; private set; }
+    public double Vertex16ConnectionOffset { get; private set; }
+    public string OutputFileNamePattern { get; private set; }
     public string? SelectedFilePath => _selectedFilePath;
     public bool UseFileAdvancedSettings { get; private set; }
     public bool DebugOutputEnabled { get; private set; }
@@ -4217,6 +4366,10 @@ internal sealed class InputFileSettingsForm : Form
         double normalPanelGap,
         double thicknessPanelGap,
         double thicknessDeleteThreshold,
+        double cornerHoleRadiusStep,
+        double minimumCornerHoleRadius,
+        double vertex16ConnectionOffset,
+        string outputFileNamePattern,
         string? selectedFilePath,
         IReadOnlyList<DwgLayoutSizeSnapshot> layoutSizes,
         IReadOnlyList<UiSavedAdvancedLayoutValue> savedAdvancedValues,
@@ -4226,6 +4379,10 @@ internal sealed class InputFileSettingsForm : Form
         NormalPanelGap = normalPanelGap;
         ThicknessPanelGap = thicknessPanelGap;
         ThicknessDeleteThreshold = thicknessDeleteThreshold;
+        CornerHoleRadiusStep = cornerHoleRadiusStep;
+        MinimumCornerHoleRadius = minimumCornerHoleRadius;
+        Vertex16ConnectionOffset = vertex16ConnectionOffset;
+        OutputFileNamePattern = outputFileNamePattern;
         _selectedFilePath = selectedFilePath;
         Text = "입력 파일 설정";
         StartPosition = FormStartPosition.CenterParent;
@@ -4286,10 +4443,10 @@ internal sealed class InputFileSettingsForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 4,
+            RowCount = 9,
             BackColor = Color.White,
             Padding = new Padding(8, 8, 8, 4),
-            MinimumSize = new Size(390, 208)
+            MinimumSize = new Size(390, 454)
         };
         settingsLayout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Absolute, 180F)
@@ -4314,6 +4471,14 @@ internal sealed class InputFileSettingsForm : Form
         _thicknessPanelGapTextBox = CreateGapTextBox(thicknessPanelGap);
         _thicknessDeleteThresholdTextBox =
             CreateGapTextBox(thicknessDeleteThreshold);
+        _outputFileNamePatternTextBox = new TextBox
+        {
+            Text = outputFileNamePattern,
+            Dock = DockStyle.Fill,
+            BorderStyle = BorderStyle.FixedSingle,
+            Margin = new Padding(4, 9, 4, 9)
+        };
+        _outputFileNamePatternTextBox.KeyDown += SettingsTextBox_KeyDown;
 
         settingsLayout.Controls.Add(
             CreateSettingsLabel("나머지 패널 간격"),
@@ -4349,6 +4514,36 @@ internal sealed class InputFileSettingsForm : Form
         settingsLayout.Controls.Add(helpLabel, 0, 3);
         settingsLayout.SetColumnSpan(helpLabel, 2);
 
+        settingsLayout.RowStyles[3] = new RowStyle(SizeType.Absolute, 38F);
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48F));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        settingsLayout.Controls.Add(CreateSettingsLabel("출력 파일 이름 규격"), 0, 4);
+        settingsLayout.Controls.Add(_outputFileNamePatternTextBox, 1, 4);
+        Label namingHelpLabel = new()
+        {
+            Text = "(파일): 원본 이름   (x): 가로   (y): 세로   (z): 높이\n" +
+                "예: (파일)123 → 원본이름123.dwg\n" +
+                "기본: (파일)_(x)x(y)x(z)   ·   확장자는 자동 추가",
+            Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(92, 101, 116),
+            Margin = new Padding(3, 4, 3, 0)
+        };
+        settingsLayout.Controls.Add(namingHelpLabel, 0, 5);
+        settingsLayout.SetColumnSpan(namingHelpLabel, 2);
+
+        settingsLayout.RowStyles[5] = new RowStyle(SizeType.Absolute, 72F);
+        for (int index = 0; index < 3; index++)
+            settingsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48F));
+        _cornerHoleRadiusStepTextBox = CreateGapTextBox(cornerHoleRadiusStep);
+        _minimumCornerHoleRadiusTextBox = CreateGapTextBox(minimumCornerHoleRadius);
+        _vertex16ConnectionOffsetTextBox = CreateGapTextBox(vertex16ConnectionOffset);
+        settingsLayout.Controls.Add(CreateSettingsLabel("반지름 반올림 단위"), 0, 6);
+        settingsLayout.Controls.Add(_cornerHoleRadiusStepTextBox, 1, 6);
+        settingsLayout.Controls.Add(CreateSettingsLabel("구멍 최소 반지름"), 0, 7);
+        settingsLayout.Controls.Add(_minimumCornerHoleRadiusTextBox, 1, 7);
+        settingsLayout.Controls.Add(CreateSettingsLabel("16패널 연결 여유"), 0, 8);
+        settingsLayout.Controls.Add(_vertex16ConnectionOffsetTextBox, 1, 8);
+
         generalSettingsGroup.Controls.Add(settingsLayout);
 
         GroupBox fileAdvancedSettingsGroup =
@@ -4370,6 +4565,14 @@ internal sealed class InputFileSettingsForm : Form
             Padding = new Padding(22, 14, 14, 12),
             Margin = new Padding(0, 0, 0, 12)
         };
+        _developerSettingsGroup = developerSettingsGroup;
+        developerSettingsGroup.MouseMove += (_, _) =>
+        {
+            if (!IsMouseOverDeveloperTitle())
+                _developerSignatureInput = string.Empty;
+        };
+        developerSettingsGroup.MouseLeave += (_, _) => _developerSignatureInput = string.Empty;
+        Deactivate += (_, _) => _developerSignatureInput = string.Empty;
 
         _debugOutputCheckBox = new CheckBox
         {
@@ -4394,8 +4597,8 @@ internal sealed class InputFileSettingsForm : Form
             Dock = DockStyle.Top,
             ColumnCount = 1,
             RowCount = 3,
-            Height = 328 + advancedSettingsHeight,
-            MinimumSize = new Size(620, 328 + advancedSettingsHeight),
+            Height = 594 + advancedSettingsHeight,
+            MinimumSize = new Size(620, 594 + advancedSettingsHeight),
             BackColor = Color.White,
             Margin = new Padding(0)
         };
@@ -4403,7 +4606,7 @@ internal sealed class InputFileSettingsForm : Form
             new ColumnStyle(SizeType.Percent, 100F)
         );
         settingsSectionsLayout.RowStyles.Add(
-            new RowStyle(SizeType.Absolute, 238F)
+            new RowStyle(SizeType.Absolute, 504F)
         );
         settingsSectionsLayout.RowStyles.Add(
             new RowStyle(SizeType.Absolute, advancedSettingsHeight)
@@ -4421,7 +4624,7 @@ internal sealed class InputFileSettingsForm : Form
             AutoScroll = true,
             AutoScrollMinSize = new Size(
                 620,
-                328 + advancedSettingsHeight
+                594 + advancedSettingsHeight
             ),
             BackColor = Color.White,
             Margin = new Padding(0),
@@ -4517,7 +4720,9 @@ internal sealed class InputFileSettingsForm : Form
             "현재 선택 파일의 개별 설정을 모두 지우시겠습니까?\n\n" +
             "나머지 패널 간격: 100\n" +
             "두께판 간격: 30\n" +
-            "높이 삭제 기준: 35",
+            "높이 삭제 기준: 35\n" +
+            "출력 파일 이름: " + DwgOutputFileName.DefaultPattern + "\n" +
+            "반지름 반올림 단위: 2.5\n구멍 최소 반지름: 5\n16패널 연결 여유: 4.5",
             "기본값 복원",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question,
@@ -4535,6 +4740,10 @@ internal sealed class InputFileSettingsForm : Form
             30.0.ToString("0.###", CultureInfo.CurrentCulture);
         _thicknessDeleteThresholdTextBox.Text =
             35.0.ToString("0.###", CultureInfo.CurrentCulture);
+        _outputFileNamePatternTextBox.Text = DwgOutputFileName.DefaultPattern;
+        _cornerHoleRadiusStepTextBox.Text = DwgGeometryDefaults.CornerHoleRadiusStep.ToString("0.###", CultureInfo.CurrentCulture);
+        _minimumCornerHoleRadiusTextBox.Text = DwgGeometryDefaults.MinimumCornerHoleRadius.ToString("0.###", CultureInfo.CurrentCulture);
+        _vertex16ConnectionOffsetTextBox.Text = DwgGeometryDefaults.Vertex16ConnectionOffset.ToString("0.###", CultureInfo.CurrentCulture);
 
         _useFileAdvancedSettingsCheckBox.Checked = false;
         _debugOutputCheckBox.Checked = false;
@@ -4978,6 +5187,18 @@ internal sealed class InputFileSettingsForm : Form
 
     private void SaveButton_Click(object? sender, EventArgs e)
     {
+        string outputFileNamePattern = _outputFileNamePatternTextBox.Text;
+        try
+        {
+            DwgOutputFileName.Create(outputFileNamePattern, "도면.dwg", 200, 160, 70);
+        }
+        catch (ArgumentException ex)
+        {
+            MessageBox.Show(this, ex.Message, "파일 이름 규격 확인",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
         if (!TryReadGap(
                 _normalPanelGapTextBox.Text,
                 "나머지 패널 간격",
@@ -4992,7 +5213,10 @@ internal sealed class InputFileSettingsForm : Form
                 _thicknessDeleteThresholdTextBox.Text,
                 "높이 삭제 기준",
                 out double thicknessDeleteThreshold
-            ))
+            ) ||
+            !TryReadPositiveSetting(_cornerHoleRadiusStepTextBox.Text, "반지름 반올림 단위", out double cornerHoleRadiusStep) ||
+            !TryReadPositiveSetting(_minimumCornerHoleRadiusTextBox.Text, "구멍 최소 반지름", out double minimumCornerHoleRadius) ||
+            !TryReadGap(_vertex16ConnectionOffsetTextBox.Text, "16패널 연결 여유", out double vertex16ConnectionOffset))
         {
             return;
         }
@@ -5000,6 +5224,10 @@ internal sealed class InputFileSettingsForm : Form
         NormalPanelGap = normalPanelGap;
         ThicknessPanelGap = thicknessPanelGap;
         ThicknessDeleteThreshold = thicknessDeleteThreshold;
+        CornerHoleRadiusStep = cornerHoleRadiusStep;
+        MinimumCornerHoleRadius = minimumCornerHoleRadius;
+        Vertex16ConnectionOffset = vertex16ConnectionOffset;
+        OutputFileNamePattern = outputFileNamePattern;
         DebugOutputEnabled =
             _debugOutputCheckBox.Checked &&
             !string.IsNullOrWhiteSpace(_selectedFilePath);
@@ -5025,6 +5253,15 @@ internal sealed class InputFileSettingsForm : Form
             : new List<UiSavedAdvancedLayoutValue>();
         SettingsSaved?.Invoke(this, EventArgs.Empty);
         Close();
+    }
+
+    private bool TryReadPositiveSetting(string text, string fieldName, out double value)
+    {
+        if (!TryReadGap(text, fieldName, out value)) return false;
+        if (value > 0.0) return true;
+        MessageBox.Show(this, fieldName + "은 0보다 큰 숫자로 입력하세요.",
+            "설정값 확인", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return false;
     }
 
     private bool TryReadGap(
@@ -5143,9 +5380,73 @@ internal sealed class DwgConversionRequest
     public double NormalPanelGap { get; init; } = 100.0;
     public double ThicknessPanelGap { get; init; } = 30.0;
     public double ThicknessDeleteThreshold { get; init; } = 35.0;
+    public double CornerHoleRadiusStep { get; init; } = DwgGeometryDefaults.CornerHoleRadiusStep;
+    public double MinimumCornerHoleRadius { get; init; } = DwgGeometryDefaults.MinimumCornerHoleRadius;
+    public double Vertex16ConnectionOffset { get; init; } = DwgGeometryDefaults.Vertex16ConnectionOffset;
+    public string OutputFileNamePattern { get; init; } = DwgOutputFileName.DefaultPattern;
     public bool DebugOutputEnabled { get; init; }
     public IReadOnlyList<DwgLayoutResizeTarget> LayoutTargets { get; init; } =
         Array.Empty<DwgLayoutResizeTarget>();
+}
+
+/// <summary>
+/// 범용 가공 설정의 기본값이다. UI 및 변환 요청이 같은 값을 사용한다.
+/// </summary>
+internal static class DwgGeometryDefaults
+{
+    public const double CornerHoleRadiusStep = 2.5;
+    public const double MinimumCornerHoleRadius = 5.0;
+    public const double Vertex16ConnectionOffset = 4.5;
+}
+
+/// <summary>
+/// 출력 파일명만 구성한다. 치수 계산 및 도면 형상은 변경하지 않는다.
+/// </summary>
+internal static class DwgOutputFileName
+{
+    public const string DefaultPattern = "(파일)_(x)x(y)x(z)";
+
+    public static string Create(
+        string? pattern, string inputPath,
+        double width, double height, double? thickness
+    )
+    {
+        pattern ??= DefaultPattern;
+        if (string.IsNullOrWhiteSpace(pattern))
+            throw new ArgumentException("출력 파일 이름 규격을 입력하세요.");
+
+        // 높이가 없는 도면은 기본 규격의 마지막 x까지 함께 생략한다.
+        if (!thickness.HasValue && pattern == DefaultPattern)
+            pattern = "(파일)_(x)x(y)";
+
+        string name = Regex.Replace(pattern, @"\(파일\)|\([xyz]\)", match =>
+            match.Value switch
+            {
+                "(파일)" => Path.GetFileNameWithoutExtension(inputPath),
+                "(x)" => width.ToString("0.###", CultureInfo.InvariantCulture),
+                "(y)" => height.ToString("0.###", CultureInfo.InvariantCulture),
+                "(z)" => thickness?.ToString("0.###", CultureInfo.InvariantCulture) ?? string.Empty,
+                _ => match.Value
+            });
+
+        // 확장자를 직접 적어도 .dwg가 두 번 붙지 않게 한다.
+        if (name.EndsWith(".dwg", StringComparison.OrdinalIgnoreCase))
+            name = name.Substring(0, name.Length - 4);
+
+        if (string.IsNullOrWhiteSpace(name) || name.EndsWith(".", StringComparison.Ordinal) ||
+            name.EndsWith(" ", StringComparison.Ordinal) ||
+            name.Any(character => character < 32 || "<>:\"/\\|?*".Contains(character)))
+            throw new ArgumentException("출력 파일 이름에 사용할 수 없는 문자가 있습니다. " +
+                "이름 끝의 점·공백과 다음 문자는 사용할 수 없습니다: < > : \" / \\ | ? *");
+
+        string stem = name.Split('.')[0];
+        if (Regex.IsMatch(stem, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", RegexOptions.IgnoreCase))
+            throw new ArgumentException("Windows에서 예약된 파일 이름은 사용할 수 없습니다: " + stem);
+        if (name.Length + 4 > 255)
+            throw new ArgumentException("출력 파일 이름은 .dwg 확장자를 포함해 255자 이하여야 합니다.");
+
+        return name + ".dwg";
+    }
 }
 
 internal sealed class DwgLayoutResizeTarget
@@ -5180,6 +5481,10 @@ internal sealed class UiSavedState
     public double? NormalPanelGap { get; init; }
     public double? ThicknessPanelGap { get; init; }
     public double? ThicknessDeleteThreshold { get; init; }
+    public double? CornerHoleRadiusStep { get; init; }
+    public double? MinimumCornerHoleRadius { get; init; }
+    public double? Vertex16ConnectionOffset { get; init; }
+    public string? OutputFileNamePattern { get; init; }
     public List<UiSavedAdvancedLayoutValue>? AdvancedLayoutValues
         { get; init; }
     public List<string>? DebugOutputFilePaths { get; init; }
