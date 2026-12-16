@@ -3590,8 +3590,7 @@ internal static class Program_V2
     }
 
     /// <summary>
-    /// 전 버전의 ResizeAndMoveCornerCircles와 같은 방식으로 처리한다.
-    /// 패널 크기 변화율의 평균으로 새 반지름을 구한 뒤 설정한 단위로 반올림하고,
+    /// 가로·세로 배율 중 작은 값으로 새 반지름을 구한 뒤 설정한 단위로 반올림하고,
     /// 반지름 변화분만큼 중심을 안쪽으로 보정해 외곽 쪽 간격이 유지되게 한다.
     /// </summary>
     private static bool ResizeAndMoveCornerHole(
@@ -3625,39 +3624,18 @@ internal static class Program_V2
 
         double widthScale = targetWidth / originalWidth;
         double heightScale = targetHeight / originalHeight;
-        double averageScale = (widthScale + heightScale) / 2.0;
+        double radiusScale = Math.Min(widthScale, heightScale);
 
         double oldRadius = circle.Radius;
 
         // 수정된 모서리 구멍 반지름은 설정 단위의 배수로 반올림한다.
         double newRadius = radiusStep * Math.Round(
-            oldRadius * averageScale / radiusStep,
+            oldRadius * radiusScale / radiusStep,
             MidpointRounding.AwayFromZero
         );
 
         // 너무 작아져 0이 되는 경우를 막는다.
         newRadius = Math.Max(minimumRadius, newRadius);
-
-        double newDiameter = newRadius * 2.0;
-
-        // 평균 배율로 계산하고 반올림한 구멍의 지름(2R)보다
-        // 목표 가로 또는 세로가 작으면, 더 짧은 목표 변의 배율만 사용해
-        // 구멍 반지름을 다시 계산한다.
-        if (targetWidth < newDiameter ||
-            targetHeight < newDiameter)
-        {
-            double shorterSideScale =
-                targetWidth <= targetHeight
-                    ? widthScale
-                    : heightScale;
-
-            newRadius = radiusStep * Math.Round(
-                oldRadius * shorterSideScale / radiusStep,
-                MidpointRounding.AwayFromZero
-            );
-
-            newRadius = Math.Max(minimumRadius, newRadius);
-        }
 
         double radiusDifference = newRadius - oldRadius;
         double moveX = 0.0;

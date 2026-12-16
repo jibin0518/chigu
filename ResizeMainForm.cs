@@ -121,6 +121,7 @@ internal sealed class ResizeMainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(1100, 700);
         ClientSize = new Size(1280, 760);
+        WindowState = FormWindowState.Maximized;
         BackColor = WindowBackground;
         Font = new Font("Segoe UI", 10F, FontStyle.Regular, GraphicsUnit.Point);
 
