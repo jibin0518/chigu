@@ -44,6 +44,7 @@ internal sealed class ResizeMainForm : Form
     private double _minimumCornerHoleRadius = DwgGeometryDefaults.MinimumCornerHoleRadius;
     private double _vertex16ConnectionOffset = DwgGeometryDefaults.Vertex16ConnectionOffset;
     private string _outputFileNamePattern = DwgOutputFileName.DefaultPattern;
+    private string _startupMonitorDeviceName = DwgWindowDefaults.StartupMonitorDeviceName;
     private InputFileSettingsForm? _inputFileSettingsForm;
 
     private static string UiStateSettingsFile => Path.Combine(
@@ -121,7 +122,6 @@ internal sealed class ResizeMainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(1100, 700);
         ClientSize = new Size(1280, 760);
-        WindowState = FormWindowState.Maximized;
         BackColor = WindowBackground;
         Font = new Font("Segoe UI", 10F, FontStyle.Regular, GraphicsUnit.Point);
 
@@ -370,6 +370,28 @@ internal sealed class ResizeMainForm : Form
         LoadSavedUiState();
     }
 
+    protected override void OnLoad(EventArgs e)
+    {
+        Screen[] screens = Screen.AllScreens;
+        Screen? selectedScreen = _startupMonitorDeviceName == DwgWindowDefaults.StartupMonitorDeviceName
+            ? screens.FirstOrDefault(candidate => !candidate.Primary)
+            : screens.FirstOrDefault(candidate => string.Equals(
+                candidate.DeviceName, _startupMonitorDeviceName, StringComparison.OrdinalIgnoreCase));
+        Screen screen = selectedScreen
+            ?? Screen.PrimaryScreen ?? Screen.FromControl(this);
+        Rectangle area = screen.WorkingArea;
+        StartPosition = FormStartPosition.Manual;
+        WindowState = FormWindowState.Normal;
+        Size restoredSize = new(
+            Math.Min(1280, area.Width), Math.Min(760, area.Height));
+        Bounds = new Rectangle(
+            area.Left + (area.Width - restoredSize.Width) / 2,
+            area.Top + (area.Height - restoredSize.Height) / 2,
+            restoredSize.Width, restoredSize.Height);
+        WindowState = FormWindowState.Maximized;
+        base.OnLoad(e);
+    }
+
     private void InputSettingsButton_Click(object? sender, EventArgs e)
     {
         if (_inputFileSettingsForm is { IsDisposed: false })
@@ -435,6 +457,7 @@ internal sealed class ResizeMainForm : Form
             _minimumCornerHoleRadius,
             _vertex16ConnectionOffset,
             _outputFileNamePattern,
+            _startupMonitorDeviceName,
             selectedFilePath,
             layoutSizes,
             savedAdvancedValues,
@@ -470,6 +493,7 @@ internal sealed class ResizeMainForm : Form
         _thicknessDeleteThreshold =
             settingsForm.ThicknessDeleteThreshold;
         _outputFileNamePattern = settingsForm.OutputFileNamePattern;
+        _startupMonitorDeviceName = settingsForm.StartupMonitorDeviceName;
         _cornerHoleRadiusStep = settingsForm.CornerHoleRadiusStep;
         _minimumCornerHoleRadius = settingsForm.MinimumCornerHoleRadius;
         _vertex16ConnectionOffset = settingsForm.Vertex16ConnectionOffset;
@@ -1282,6 +1306,7 @@ internal sealed class ResizeMainForm : Form
                 MinimumCornerHoleRadius = _minimumCornerHoleRadius,
                 Vertex16ConnectionOffset = _vertex16ConnectionOffset,
                 OutputFileNamePattern = _outputFileNamePattern,
+                StartupMonitorDeviceName = _startupMonitorDeviceName,
                 AdvancedLayoutValues =
                     _advancedLayoutValuesByFilePath
                         .SelectMany(pair => pair.Value)
@@ -1411,6 +1436,7 @@ internal sealed class ResizeMainForm : Form
             _outputFileNamePattern = string.IsNullOrWhiteSpace(state.OutputFileNamePattern)
                 ? DwgOutputFileName.DefaultPattern
                 : state.OutputFileNamePattern;
+            _startupMonitorDeviceName = state.StartupMonitorDeviceName ?? DwgWindowDefaults.StartupMonitorDeviceName;
             _cornerHoleRadiusStep = IsValidGap(state.CornerHoleRadiusStep) && state.CornerHoleRadiusStep > 0
                 ? state.CornerHoleRadiusStep!.Value : DwgGeometryDefaults.CornerHoleRadiusStep;
             _minimumCornerHoleRadius = IsValidGap(state.MinimumCornerHoleRadius) && state.MinimumCornerHoleRadius > 0
@@ -4330,6 +4356,21 @@ internal sealed class InputFileSettingsForm : Form
     private readonly TextBox _minimumCornerHoleRadiusTextBox;
     private readonly TextBox _vertex16ConnectionOffsetTextBox;
     private readonly TextBox _outputFileNamePatternTextBox;
+    private readonly ComboBox _startupMonitorComboBox;
+
+    private sealed class StartupMonitorChoice
+    {
+        public string DeviceName { get; }
+        private readonly string _label;
+
+        public StartupMonitorChoice(string deviceName, string label)
+        {
+            DeviceName = deviceName;
+            _label = label;
+        }
+
+        public override string ToString() => _label;
+    }
     private readonly CheckBox _useFileAdvancedSettingsCheckBox;
     private readonly CheckBox _debugOutputCheckBox;
     private readonly List<LayoutSizeInputRow> _fileLayoutRows = new();
@@ -4356,6 +4397,7 @@ internal sealed class InputFileSettingsForm : Form
     public double MinimumCornerHoleRadius { get; private set; }
     public double Vertex16ConnectionOffset { get; private set; }
     public string OutputFileNamePattern { get; private set; }
+    public string StartupMonitorDeviceName { get; private set; }
     public string? SelectedFilePath => _selectedFilePath;
     public bool UseFileAdvancedSettings { get; private set; }
     public bool DebugOutputEnabled { get; private set; }
@@ -4371,6 +4413,7 @@ internal sealed class InputFileSettingsForm : Form
         double minimumCornerHoleRadius,
         double vertex16ConnectionOffset,
         string outputFileNamePattern,
+        string startupMonitorDeviceName,
         string? selectedFilePath,
         IReadOnlyList<DwgLayoutSizeSnapshot> layoutSizes,
         IReadOnlyList<UiSavedAdvancedLayoutValue> savedAdvancedValues,
@@ -4384,6 +4427,7 @@ internal sealed class InputFileSettingsForm : Form
         MinimumCornerHoleRadius = minimumCornerHoleRadius;
         Vertex16ConnectionOffset = vertex16ConnectionOffset;
         OutputFileNamePattern = outputFileNamePattern;
+        StartupMonitorDeviceName = startupMonitorDeviceName;
         _selectedFilePath = selectedFilePath;
         Text = "입력 파일 설정";
         StartPosition = FormStartPosition.CenterParent;
@@ -4444,10 +4488,10 @@ internal sealed class InputFileSettingsForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 9,
+            RowCount = 11,
             BackColor = Color.White,
             Padding = new Padding(8, 8, 8, 4),
-            MinimumSize = new Size(390, 454)
+            MinimumSize = new Size(390, 540)
         };
         settingsLayout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Absolute, 180F)
@@ -4545,6 +4589,53 @@ internal sealed class InputFileSettingsForm : Form
         settingsLayout.Controls.Add(CreateSettingsLabel("16패널 연결 여유"), 0, 8);
         settingsLayout.Controls.Add(_vertex16ConnectionOffsetTextBox, 1, 8);
 
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48F));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+        _startupMonitorComboBox = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(4, 9, 4, 9)
+        };
+        _startupMonitorComboBox.Items.Add(
+            new StartupMonitorChoice(DwgWindowDefaults.StartupMonitorDeviceName, "보조 모니터 (기본값)"));
+        _startupMonitorComboBox.Items.Add(
+            new StartupMonitorChoice(string.Empty, "주 모니터"));
+        Screen[] screens = Screen.AllScreens;
+        for (int index = 0; index < screens.Length; index++)
+        {
+            Screen screen = screens[index];
+            if (screen.Primary && !string.Equals(screen.DeviceName,
+                startupMonitorDeviceName, StringComparison.OrdinalIgnoreCase))
+                continue;
+            _startupMonitorComboBox.Items.Add(new StartupMonitorChoice(
+                screen.DeviceName,
+                $"{(screen.Primary ? "선택한 모니터 · 현재 주 모니터" : "보조 모니터")} ({screen.DeviceName}, {screen.Bounds.Width}×{screen.Bounds.Height})"));
+        }
+        StartupMonitorChoice? savedMonitor = _startupMonitorComboBox.Items
+            .Cast<StartupMonitorChoice>()
+            .FirstOrDefault(choice => string.Equals(choice.DeviceName,
+                startupMonitorDeviceName, StringComparison.OrdinalIgnoreCase));
+        if (savedMonitor == null && !string.IsNullOrEmpty(startupMonitorDeviceName))
+        {
+            savedMonitor = new StartupMonitorChoice(startupMonitorDeviceName,
+                $"연결되지 않은 모니터 ({startupMonitorDeviceName})");
+            _startupMonitorComboBox.Items.Add(savedMonitor);
+        }
+        _startupMonitorComboBox.SelectedItem = savedMonitor
+            ?? _startupMonitorComboBox.Items[0];
+        settingsLayout.Controls.Add(CreateSettingsLabel("시작 모니터"), 0, 9);
+        settingsLayout.Controls.Add(_startupMonitorComboBox, 1, 9);
+        Label monitorHelpLabel = new()
+        {
+            Text = "다음 실행부터 적용됩니다. 연결되지 않은 경우 주 모니터에서 시작합니다.",
+            Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(92, 101, 116),
+            Margin = new Padding(3, 4, 3, 0)
+        };
+        settingsLayout.Controls.Add(monitorHelpLabel, 0, 10);
+        settingsLayout.SetColumnSpan(monitorHelpLabel, 2);
+
         generalSettingsGroup.Controls.Add(settingsLayout);
 
         GroupBox fileAdvancedSettingsGroup =
@@ -4598,8 +4689,8 @@ internal sealed class InputFileSettingsForm : Form
             Dock = DockStyle.Top,
             ColumnCount = 1,
             RowCount = 3,
-            Height = 594 + advancedSettingsHeight,
-            MinimumSize = new Size(620, 594 + advancedSettingsHeight),
+            Height = 680 + advancedSettingsHeight,
+            MinimumSize = new Size(620, 680 + advancedSettingsHeight),
             BackColor = Color.White,
             Margin = new Padding(0)
         };
@@ -4607,7 +4698,7 @@ internal sealed class InputFileSettingsForm : Form
             new ColumnStyle(SizeType.Percent, 100F)
         );
         settingsSectionsLayout.RowStyles.Add(
-            new RowStyle(SizeType.Absolute, 504F)
+            new RowStyle(SizeType.Absolute, 590F)
         );
         settingsSectionsLayout.RowStyles.Add(
             new RowStyle(SizeType.Absolute, advancedSettingsHeight)
@@ -4625,7 +4716,7 @@ internal sealed class InputFileSettingsForm : Form
             AutoScroll = true,
             AutoScrollMinSize = new Size(
                 620,
-                594 + advancedSettingsHeight
+                680 + advancedSettingsHeight
             ),
             BackColor = Color.White,
             Margin = new Padding(0),
@@ -4723,7 +4814,7 @@ internal sealed class InputFileSettingsForm : Form
             "두께판 간격: 30\n" +
             "높이 삭제 기준: 35\n" +
             "출력 파일 이름: " + DwgOutputFileName.DefaultPattern + "\n" +
-            "반지름 반올림 단위: 2.5\n구멍 최소 반지름: 5\n16패널 연결 여유: 4.5",
+            "반지름 반올림 단위: 2.5\n구멍 최소 반지름: 5\n16패널 연결 여유: 4.5\n시작 모니터: 보조 모니터",
             "기본값 복원",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question,
@@ -4742,6 +4833,7 @@ internal sealed class InputFileSettingsForm : Form
         _thicknessDeleteThresholdTextBox.Text =
             35.0.ToString("0.###", CultureInfo.CurrentCulture);
         _outputFileNamePatternTextBox.Text = DwgOutputFileName.DefaultPattern;
+        _startupMonitorComboBox.SelectedIndex = 0;
         _cornerHoleRadiusStepTextBox.Text = DwgGeometryDefaults.CornerHoleRadiusStep.ToString("0.###", CultureInfo.CurrentCulture);
         _minimumCornerHoleRadiusTextBox.Text = DwgGeometryDefaults.MinimumCornerHoleRadius.ToString("0.###", CultureInfo.CurrentCulture);
         _vertex16ConnectionOffsetTextBox.Text = DwgGeometryDefaults.Vertex16ConnectionOffset.ToString("0.###", CultureInfo.CurrentCulture);
@@ -5229,6 +5321,9 @@ internal sealed class InputFileSettingsForm : Form
         MinimumCornerHoleRadius = minimumCornerHoleRadius;
         Vertex16ConnectionOffset = vertex16ConnectionOffset;
         OutputFileNamePattern = outputFileNamePattern;
+        StartupMonitorDeviceName =
+            (_startupMonitorComboBox.SelectedItem as StartupMonitorChoice)?.DeviceName
+            ?? DwgWindowDefaults.StartupMonitorDeviceName;
         DebugOutputEnabled =
             _debugOutputCheckBox.Checked &&
             !string.IsNullOrWhiteSpace(_selectedFilePath);
@@ -5470,8 +5565,14 @@ internal sealed class LayoutSizeInputRow
     public required TextBox ThicknessTextBox { get; init; }
 }
 
+internal static class DwgWindowDefaults
+{
+    public const string StartupMonitorDeviceName = "@secondary";
+}
+
 internal sealed class UiSavedState
 {
+    public string? StartupMonitorDeviceName { get; init; }
     public string? FileListPath { get; init; }
     public string? FileSearchText { get; init; }
     public string? ManualOutputPath { get; init; }

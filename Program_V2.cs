@@ -37,6 +37,7 @@ internal static class Program_V2
 
         // 모서리 구멍: 기존 배율 계산 후 반지름을 이 간격으로 반올림
         public const double CornerHoleRadiusStep = DwgGeometryDefaults.CornerHoleRadiusStep;
+        public const double CornerHoleScaleExponent = 0.4;
         public const double MinimumCornerHoleRadius = DwgGeometryDefaults.MinimumCornerHoleRadius;
         public const int MaximumCornerHoleCount = 4;
         public const int MinimumCornerHoleCount = 2;
@@ -3590,7 +3591,7 @@ internal static class Program_V2
     }
 
     /// <summary>
-    /// 가로·세로 배율 중 작은 값으로 새 반지름을 구한 뒤 설정한 단위로 반올림하고,
+    /// 가로·세로 배율 곱에 지수 0.4를 적용해 새 반지름을 구한 뒤 설정한 단위로 반올림하고,
     /// 반지름 변화분만큼 중심을 안쪽으로 보정해 외곽 쪽 간격이 유지되게 한다.
     /// </summary>
     private static bool ResizeAndMoveCornerHole(
@@ -3624,7 +3625,7 @@ internal static class Program_V2
 
         double widthScale = targetWidth / originalWidth;
         double heightScale = targetHeight / originalHeight;
-        double radiusScale = Math.Min(widthScale, heightScale);
+        double radiusScale = Math.Pow(widthScale * heightScale, Rules.CornerHoleScaleExponent);
 
         double oldRadius = circle.Radius;
 
